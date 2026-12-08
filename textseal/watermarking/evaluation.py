@@ -23,7 +23,7 @@ from typing import Optional
 from sentence_transformers import SentenceTransformer
 import torch
 
-from textseal.watermarking.detector import build_detector, dual_key_channels, fuse_key_scores
+from textseal.watermarking.detector import TextSeal2Detector, build_detector, dual_key_channels, fuse_key_scores
 
 # HF creates warning when using multiprocessing after tokenizers import
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -123,6 +123,12 @@ class WatermarkEvaluator:
             "entropy_filtered": entropy_threshold is not None,
             "entropy_threshold": entropy_threshold
         }
+        if isinstance(detector, TextSeal2Detector) and detector.model is not None and entropy_threshold is None:
+            # TextSeal2's default test when a model is loaded; the public / private / fused channels stay on the
+            # native per-key test, and `score` on the mean per-token score
+            centred = detector.detect(text, scoring_method)
+            stats.update(p_value=centred["p_value"], z_score=centred["z_score"], toks_scored=centred["n_tokens"],
+                         det=bool(centred["p_value"] < self.config.detection_threshold), method="centred")
 
         if watermark_type in ["greenlist", "dipmark", "synthid"] or watermark_type.startswith("synthid"):
             # Calculate proportion of green tokens

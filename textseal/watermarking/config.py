@@ -47,7 +47,7 @@ MODEL_NAMES = [
     "deepseek-ai/DeepSeek-R1-Distill-Llama-70B",
     "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
     "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
-    # QwenQ models
+    # Qwen reasoning models
     "Qwen/QwQ-32B-Preview",
     "Qwen/QwQ-32B",
     "Qwen/Qwen3-4B-Thinking-2507",

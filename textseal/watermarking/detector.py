@@ -1,5 +1,8 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
+import functools
+import math
+
 import numpy as np
 from dataclasses import dataclass, replace
 from scipy import special
@@ -9,7 +12,16 @@ import torch
 from transformers import PreTrainedTokenizer, PreTrainedModel
 
 from textseal.watermarking.config import WatermarkConfig
-from textseal.watermarking.core import SYNTHID_ROUND_STRIDE, copula_scores, score_listed_tokens, synthid_official_g_values
+from textseal.watermarking.core import (
+    _M,
+    _P2,
+    SYNTHID_ROUND_STRIDE,
+    _weighted_sum,
+    copula_scores,
+    keyed_uniform,
+    score_listed_tokens,
+    synthid_official_g_values,
+)
 from textseal.watermarking.textgrain import TextGrainConfig, score_pairs
 
 
@@ -641,8 +653,92 @@ class TextSealDetector:
         return [self._score_text(tokens, entropies, scoring_method) for tokens, entropies in zip(token_lists, entropies_list)]
 
 
+@torch.no_grad()
+def _next_token_topk(model, token_ids: list[int], prefix_ids: list[int] = (), k: int = 16):
+    """
+    The model's top-k next tokens: row j is its law of token_ids[j] given prefix_ids + token_ids[:j] (NaN for row 0
+    without prefix). Returns top_ids (n, k), top_probs (n, k).
+    """
+    ids, start, n = list(prefix_ids) + list(token_ids), len(prefix_ids), len(token_ids)
+    top_ids, top_probs = np.zeros((n, k), dtype=np.int64), np.full((n, k), np.nan)
+    if n > (start == 0):
+        logits = model(torch.tensor([ids[:-1]], device=next(model.parameters()).device)).logits[0, max(start, 1) - 1:]
+        probs, idx = torch.softmax(logits.float(), dim=-1).topk(k, dim=-1)
+        top_ids[n - len(idx):], top_probs[n - len(idx):] = idx.cpu().numpy(), probs.double().cpu().numpy()
+    return top_ids, top_probs
+
+
+@functools.lru_cache(maxsize=1)
+def _race_weight_tables(npts: int = 241) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Expected shift of the keyed Gaussian of a token of probability p under TextSeal2's race, on log p in [-14, 0]:
+    when it wins (mu_token) and when it loses (mu_alternative). Returns (log_p, mu_token, mu_alternative).
+    """
+    log_p = np.linspace(-14, 0, npts)
+    p = np.exp(log_p)
+    v = (np.arange(200000) + 0.5) / 200000
+    mu_token = np.array([special.ndtri(v**pi).mean() for pi in p]) - special.ndtri(v).mean()
+    t = -np.log1p(-(np.arange(600) + 0.5) / 600)
+    w = (np.arange(600) + 0.5) / 600
+    mu_alternative = np.array([special.ndtri(np.exp(-pi * t)[:, None] * w[None, :]).mean() for pi in p])
+    return log_p, mu_token, mu_alternative - special.ndtri(w).mean()
+
+
+def _cells(ids: np.ndarray, top_ids, top_probs, ngram: int, positions: np.ndarray, race: bool = False):
+    """
+    Cells (window, token) of the scored positions and (window, a) of the model's top-k alternatives a (row j of
+    top_ids / top_probs is the law of token j), with weights +1 and -q_a, or with race=True the expected shift of
+    their G* under TextSeal2's race when they win or lose. Without top_ids, the tokens alone. Returns (cells, weights).
+    """
+    windows = np.lib.stride_tricks.sliding_window_view(ids, ngram)[positions - ngram]
+    cells, weights = [np.column_stack([windows, ids[positions]])], [np.ones(len(positions))]
+    if top_ids is not None:
+        alternatives = np.asarray(top_ids, dtype=np.int64)[positions]
+        probs = np.asarray(top_probs, dtype=np.float64)[positions]
+        alternative_weights = -probs
+        if race:
+            log_p, mu_token, mu_alternative = _race_weight_tables()
+            hit = alternatives == ids[positions][:, None]
+            q_token = np.where(hit.any(1), (probs * hit).sum(1), probs[:, -1])  # unlisted: bounded by the k-th
+            weights = [np.interp(np.log(np.maximum(q_token, 1e-12)), log_p, mu_token)]
+            alternative_weights = np.where(hit, 0.0, np.interp(np.log(np.maximum(probs, 1e-12)), log_p, mu_alternative))
+        cells.append(np.column_stack([np.repeat(windows, alternatives.shape[1], axis=0), alternatives.reshape(-1)]))
+        weights.append(alternative_weights.reshape(-1))
+    return np.concatenate(cells), np.concatenate(weights)
+
+
+def _gaussian_test(cells: np.ndarray, weights: np.ndarray, wm_args: WatermarkConfig) -> tuple[float, float]:
+    """
+    Z = sum_c a_c G_c / sqrt(var sum_c a_c^2) over distinct cells, the weights of cells the PRF hashes alike summed
+    (one draw under the keys). G_c = (w_A g_A + w_B g_B) / |w| with g_k = Phi^-1(u_k) of the cell: key weights (1, 1)
+    for textseal2 (G*), (mixing_alpha, 1 - mixing_alpha) for textseal. Without watermark the G_c are i.i.d. with mean 0
+    and variance var (1 with the 53-bit PRF; the 13-bit PRF's mid-bin normals have their table's), so Z is N(0, 1).
+    Returns (log10 p, Z).
+    """
+    if not len(weights):
+        return 0.0, 0.0
+    inputs = cells
+    if wm_args.prf == "textseal":  # the 13-bit PRF hashes _weighted_sum(window) + _P2 * token, which windows can share
+        windows, tokens = torch.from_numpy(cells[:, :-1]), torch.from_numpy(cells[:, -1])
+        inputs = (_weighted_sum(windows) + _P2 * tokens).numpy()[:, None]
+    _, first, inverse = np.unique(inputs, axis=0, return_index=True, return_inverse=True)
+    cells, weights = cells[first], np.bincount(inverse.reshape(-1), weights=weights, minlength=len(first))
+    if not weights.any():
+        return 0.0, 0.0
+    alpha = wm_args.mixing_alpha if wm_args.watermark_type == "textseal" else 0.5
+    w, x, var = torch.from_numpy(cells[:, :-1]), torch.from_numpy(cells[:, -1:]), 1.0
+    u_a, u_b = (keyed_uniform(w, x, key, wm_args.prf)[:, 0].numpy() for key in (wm_args.key_a, wm_args.key_b))
+    if wm_args.prf == "textseal":  # mid-bin uniforms of the 13-bit PRF
+        u_a, u_b = ((np.rint(u * _M) + 0.5) / _M for u in (u_a, u_b))
+        var = float(np.mean(special.ndtri((np.arange(_M) + 0.5) / _M) ** 2))
+    z = float(weights @ (alpha * special.ndtri(u_a) + (1 - alpha) * special.ndtri(u_b)))
+    z /= math.sqrt(var * (alpha**2 + (1 - alpha) ** 2) * float(weights @ weights))
+    return float(special.log_ndtr(-z)) / math.log(10), z
+
+
 class TextSeal2Detector(WmDetector):
-    """TextSeal2: score -log Phi(-G*), G* = (Phi^-1(u_A) + Phi^-1(u_B)) / sqrt 2, Exp(1) without watermark (Gamma test)."""
+    """TextSeal2: score -log Phi(-G*), G* = (Phi^-1(u_A) + Phi^-1(u_B)) / sqrt 2, Exp(1) without watermark (Gamma test).
+    With a model, detect() runs the centred test (centred_test)."""
 
     def score_tok(self, ngram_tokens, token_id):
         keys = [self.wm_args.key_a, self.wm_args.key_b]
@@ -661,6 +757,133 @@ class TextSeal2Detector(WmDetector):
 
     def get_pvalue(self, score: float, ntoks: int, eps: float = 1e-200, alpha: float = None):
         return max(float(special.gammaincc(ntoks, score)), eps) if ntoks else 1.0
+
+    def detect(self, text, scoring_method: str | None = None) -> dict:
+        """
+        Detect one text (a string or token ids) on the positions get_scores_by_t keeps (scoring_method, default
+        wm_args'): the centred test with the model, else the Gamma test.
+        """
+        token_ids = _token_ids(self.tokenizer, [text])[0]
+        if self.model is not None:
+            return self.centred_test(token_ids, *_next_token_topk(self.model, token_ids), scoring_method)
+        sm = scoring_method or self.wm_args.scoring_method
+        seen = set() if sm in ("v1", "v2") else None
+        scores = self.get_scores_by_t([token_ids], scoring_method=sm, seen_windows=seen)[0]
+        p_value = self.get_pvalue(float(sum(scores)), len(scores))
+        return {"p_value": p_value, "log10_p_value": math.log10(p_value), "n_tokens": len(scores),
+                "detected": p_value < 0.01, "method": "native"}
+
+    def centred_test(self, token_ids: list[int], top_ids, top_probs, scoring_method: str | None = None) -> dict:
+        """
+        Centred test from the model's top-k next tokens and probabilities (n, k), row j for token j: the cells of the
+        positions get_scores_by_t keeps, with race weights (_cells), Z ~ N(0, 1) without watermark (_gaussian_test).
+        """
+        sm = scoring_method or self.wm_args.scoring_method
+        _, masks = self.get_scores_by_t([token_ids], scoring_method=sm, return_aux=True,
+                                        seen_windows=set() if sm in ("v1", "v2") else None)
+        ids, positions = np.asarray(token_ids, dtype=np.int64), self.ngram + np.flatnonzero(masks[0])
+        cells = _cells(ids, top_ids, top_probs, self.ngram, positions, race=True) if len(positions) else ([], [])
+        log10_p, z = _gaussian_test(*cells, self.wm_args)
+        return {"p_value": 10**log10_p, "log10_p_value": log10_p, "z_score": z, "n_tokens": len(positions),
+                "detected": 10**log10_p < 0.01, "method": "centred"}
+
+
+class DistillationDetector:
+    """
+    Was a suspect model distilled from text watermarked with wm_config? One test over all of the suspect's answers.
+    - textseal2, textseal: centred on a reference model that shares the teacher's tokenizer (reference_model, needed
+      only here). This is essentially their usual detector (the same keyed uniforms), except for repeats: the cells of
+      every scored position (_cells) are pooled over the answers instead of being deduplicated: a repeated (window,
+      token) is one draw whose weight sums its occurrences, and the null variance counts them (_gaussian_test).
+      With repeated_windows="skip" a window counts at its first use in each answer.
+    - Other watermark types: the scheme's detector (build_detector) scores every answer, deduplicated by its
+      scoring_method across all answers, and its get_pvalue tests the sum.
+    """
+
+    def __init__(self, tokenizer, wm_config: WatermarkConfig, reference_model: PreTrainedModel = None, top_k: int = 16):
+        self.centred = wm_config.watermark_type in ("textseal2", "textseal")
+        if self.centred and wm_config.key_a == wm_config.key_b:
+            raise ValueError("distillation detection needs two different keys")
+        self.tokenizer, self.wm_config, self.reference_model, self.top_k = tokenizer, wm_config, reference_model, top_k
+        self.detector = None if self.centred else build_detector(tokenizer, wm_config)
+
+    def detect(self, texts: list[str], prompts: list[str] = None) -> dict:
+        """
+        One test over all answers (generated text only). prompts, optional: each answer's prompt as rendered; the
+        reference reads it first, and windows copied from it are not scored.
+        """
+        return self.detect_tokens(*self.reference_features(texts, prompts))
+
+    def detect_model(self, model: PreTrainedModel, tokenizer: PreTrainedTokenizer, prompts, generation=None) -> dict:
+        """
+        Ask a suspect model `prompts` (a list of strings, or {domain: list} for per-domain diagnostics) and test all of
+        its answers at once. generation: distillation_audit.GenerationArgs (seeded sampling, system prompt). The
+        suspect's chat template renders each prompt; the reference reads it rendered with the teacher's tokenizer.
+        Returns detect()'s result over every answer, the answers, and per domain the test of its answers alone.
+        """
+        from textseal.watermarking import distillation_audit as audit
+
+        generation = generation or audit.GenerationArgs()
+        by_domain = prompts if isinstance(prompts, dict) else {"all": list(prompts)}
+        answers = audit.generate_answers(model, tokenizer, by_domain, generation)
+        name, system = audit.template_name(self.reference_model, self.tokenizer), generation.system_prompt
+        features = {domain: self.reference_features(answers[domain], [
+            audit.render_prompt(self.tokenizer, name, p, system, generation.enable_thinking) for p in ps])
+            for domain, ps in by_domain.items()}
+        joint = [[x for f in features.values() for x in f[i]] for i in range(3)]
+        report = {**self.detect_tokens(*joint), "answers": answers if isinstance(prompts, dict) else answers["all"]}
+        if isinstance(prompts, dict):
+            report["domains"] = {domain: self.detect_tokens(*f) for domain, f in features.items()}
+        return report
+
+    def reference_features(self, texts: list[str], prompts: list[str] = None) -> tuple:
+        """detect_tokens inputs: answer and prompt token ids, and the reference's (top_ids, top_probs) per answer."""
+        if isinstance(texts, str):
+            raise TypeError("detect() takes the list of the suspect's answers")
+        answers = _token_ids(self.tokenizer, texts)
+        prompt_ids = _token_ids(self.tokenizer, prompts) if prompts is not None else [[] for _ in answers]
+        bos = getattr(self.tokenizer, "bos_token_id", None)
+        features = [_next_token_topk(self.reference_model, ids, p or ([bos] if bos is not None else []), self.top_k)
+                    if self.centred and self.reference_model is not None else (None, None)
+                    for ids, p in zip(answers, prompt_ids)]
+        return answers, features, prompt_ids
+
+    def detect_tokens(self, answers, features=None, prompt_ids=None) -> dict:
+        """detect() from token ids, reference features ((top_ids, top_probs) (n, k) per answer) and prompt ids."""
+        if self.detector is not None:
+            return self._scheme_test(answers, prompt_ids)
+        ng, cells, n_tokens = self.wm_config.ngram, [], 0
+        for ii, ids in enumerate(answers):
+            ids, prompt = np.asarray(ids, dtype=np.int64), list(prompt_ids[ii]) if prompt_ids is not None else []
+            seen, positions = {tuple(prompt[j:j + ng]) for j in range(len(prompt) - ng + 1)}, []
+            for pos in range(ng, len(ids)):
+                window = tuple(ids[pos - ng:pos].tolist())
+                if window not in seen:
+                    positions.append(pos)
+                    if self.wm_config.repeated_windows == "skip":
+                        seen.add(window)
+            if positions:
+                cells.append(_cells(ids, *(features[ii] if features else (None, None)), ng, np.array(positions)))
+                n_tokens += len(positions)
+        log10_p, z = _gaussian_test(*map(np.concatenate, zip(*cells)), self.wm_config) if cells else (0.0, 0.0)
+        return {"p_value": 10**log10_p, "log10_p_value": log10_p, "z_score": z, "detected": 10**log10_p < 0.01,
+                "n_texts": len(answers), "n_tokens": n_tokens}
+
+    def _scheme_test(self, answers, prompt_ids=None) -> dict:
+        """The scheme's own test over all answers; the dedup keys of the prompts (scoring_method) count as seen."""
+        sm, k = self.wm_config.scoring_method, self.wm_config.ngram + (self.wm_config.scoring_method == "v2")
+        seen = None
+        if sm in ("v1", "v2"):
+            seen = {tuple(p[j:j + k]) for p in prompt_ids or [] for j in range(len(p) - k + 1)}
+        answers = [[int(t) for t in ids] for ids in answers]
+        scores = self.detector.get_scores_by_t(answers, scoring_method=sm, seen_windows=seen)
+        scores = [s for answer in scores for s in answer]
+        p_value = float(self.detector.get_pvalue(float(np.sum(scores)), len(scores), 1e-200)) if scores else 1.0
+        return {"p_value": p_value, "log10_p_value": math.log10(p_value), "detected": p_value < 0.01,
+                "n_texts": len(answers), "n_tokens": len(scores)}
+
+
+TextSealDistillationDetector = DistillationDetector
 
 
 class TextGrainDetector(WmDetector):

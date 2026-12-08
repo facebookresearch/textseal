@@ -26,3 +26,7 @@ CLAUDE*
 dist/
 build/
 *.egg-info/
+
+# Test fixtures
+!tests/fixtures/*.json
+!textseal/watermarking/distillation_prompt_sets.json

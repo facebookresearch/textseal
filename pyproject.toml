@@ -53,7 +53,7 @@ textseal-watermark = "textseal.watermarking.main:main"
 include = ["textseal*"]
 
 [tool.setuptools.package-data]
-textseal = ["py.typed"]
+textseal = ["py.typed", "watermarking/distillation_prompt_sets.json", "analysis/textseal2/eli5_dropped_rows.txt.gz"]
 
 [tool.black]
 line-length = 120

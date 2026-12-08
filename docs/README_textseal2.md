@@ -9,6 +9,7 @@ TextSeal2 is a distortion-free, two-key generation-time watermark that keeps wor
 **Sampling.** For a window `w` of the last 3 tokens and every candidate token `v`, each key gives a uniform `u_k(w, v)` and a Gaussian `G_k = Φ⁻¹(u_k)`. The two keys are merged into a virtual key `G* = (G_A + G_B) / √2`, blended with fresh noise, `z = ρ G* + √(1 − ρ²) η`, and turned into an exponential clock `E_v = −log Φ(z)`. The next token is the winner of the race `argmin_v E_v / p_v`. The clocks are i.i.d. Exp(1) over keys and noise, so every token follows the model exactly (distortion-free); `ρ` trades diversity for detection.
 
 **Detection.** Each (window, token) pair is scored once with `s = −log Φ(−G*)`, which is Exp(1) without watermark; the sum over `n` pairs is tested against Gamma(n, 1). Key A alone gives a public test.
+With the model (`build_detector(tok, cfg, model).detect(text)`, and the post-hoc evaluation), the centred test is the default: the token and the model's top-16 alternatives at each position the Gamma test scores are weighted by the expected shift of their `G*` under the race, and `Z = Σ a_c G*_c / √(Σ a_c²)` is exactly N(0, 1) without watermark. Distillation detection: [README_distillation.md](README_distillation.md).
 
 **Speculative decoding.** Drafts are races on the drafter's law. With block verification (Sun et al., 2025), the kept length and the last token are drawn jointly by a race on the leftovers of the draft races (the *residual-J race*), so the output law is exactly the target's and the acceptance is exactly block verification's, while the emitted tokens stay keyed. A window's keyed values are used at most once per answer.
 
@@ -59,7 +60,7 @@ p_value = det.get_pvalue(sum(scores), len(scores))
 |---|---|
 | `watermarking/core.py` | 53-bit PRF (`prf_hires`, `keyed_uniform`), copula clocks and scores, races, official SynthID g-values |
 | `watermarking/generator.py` | `CopulaGenerator` (TextSeal2, AutoMark), `TextGrainGenerator`, TextSeal's `per_key` and SynthID's official options |
-| `watermarking/detector.py` | `TextSeal2Detector`, `TextGrainDetector`, token-id inputs for every detector |
+| `watermarking/detector.py` | `TextSeal2Detector` (Gamma and centred tests), `DistillationDetector`, `TextGrainDetector`, token-id inputs for every detector |
 | `watermarking/speculative.py` | `SpeculativeGenerator` (KV-cached, rollback for hybrid models such as Qwen3.5) and the baselines' block verification |
 | `watermarking/verification.py` | Block verification law, the residual-J race and its ablations, the token-level race coupling (with exactness self-tests) |
 | `watermarking/textgrain.py`, `sinkhorn_triton.py` | textGrain (Algorithms 1 and A.1 of its report) |

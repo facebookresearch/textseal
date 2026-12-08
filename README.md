@@ -6,6 +6,7 @@ Meta Text Seal is a toolkit for LLM generation-time watermarking, post-hoc text 
 [[`textseal paper`](https://arxiv.org/abs/2605.12456)]
 [[`textseal2 paper`](https://arxiv.org/abs/2610.40613)]
 [[`contamination paper`](https://ai.meta.com/research/publications/detecting-benchmark-detection-through-watermarking/)]
+[[`radioactivity paper`](https://arxiv.org/abs/2402.14904)]
 [[`meta seal`](https://facebookresearch.github.io/meta-seal)]
 [[`colab`](https://colab.research.google.com/github/facebookresearch/textseal/blob/main/notebooks/textseal_colab.ipynb)]
 
@@ -37,13 +38,40 @@ wm_config = WatermarkConfig(watermark_type="textseal2", secret_key=42, ngram=3, 
 generator = build_generator(model, tokenizer, wm_config)
 texts = generator.generate([prompt], max_gen_len=200, temperature=1.0, top_p=0.95)
 
-# Detect watermark (Gamma test on the virtual key, each (window, token) scored once)
-detector = build_detector(tokenizer, wm_config)
-scores = detector.get_scores_by_t(texts, scoring_method="v2", seen_windows=set())[0]
-print(f"p-value: {detector.get_pvalue(sum(scores), len(scores)):.2e}")
+# Detect watermark (centred test with the model; without it, the Gamma test on each (window, token) once)
+detector = build_detector(tokenizer, wm_config, model)
+print(f"p-value: {detector.detect(texts[0])['p_value']:.2e}")
 ```
 
 See the [TextSeal2 README](docs/README_textseal2.md) for speculative decoding and the paper's experiments, and the [TextSeal README](docs/README_textseal.md) for TextSeal (localized detection, `python demo.py`).
+
+
+## Distillation Detection Quick Start
+
+Was a suspect model distilled from your watermarked outputs? Models trained on watermarked text inherit the watermark
+([radioactivity](https://arxiv.org/abs/2402.14904)), so one test over all of the suspect's answers can detect it.
+
+```python
+from textseal.watermarking.detector import DistillationDetector
+
+suspect_answers = [...]  # the suspect's answers to your prompts
+
+# The teacher's watermark config, and a reference model with the teacher's tokenizer (here the teacher)
+detector = DistillationDetector(tokenizer, wm_config, reference_model=model)
+print(f"p-value: {detector.detect(suspect_answers)['p_value']:.2e}")
+```
+
+To audit a suspect model, ask it a set of prompts and test all of its answers at once:
+
+```python
+prompts = [...]  # replace with the set of prompts you want to test
+report = detector.detect_model(suspect, suspect_tokenizer, prompts)
+print(f"p-value: {report['p_value']:.2e}")
+```
+
+Built-in prompt sets: `load_prompt_set(domains=["math", "code", "freeform"])` in `textseal.watermarking.distillation_audit`.
+Command line: `python -m textseal.watermarking.distillation_audit`. See [README_distillation.md](docs/README_distillation.md)
+for other watermark types, the options and the audit.
 
 
 ## Quick Start for Post-hoc Watermarking
@@ -273,6 +301,8 @@ Distortion-free watermarking that stays exact under speculative decoding.
 Post-hoc watermarking through rephrasing with a watermarked LLM.
 - **[Detecting Benchmark Contamination Through Watermarking](https://ai.meta.com/research/publications/detecting-benchmark-detection-through-watermarking/)**:
 Detecting training data contamination with watermarked benchmarks.
+- **[Watermarking Makes Language Models Radioactive](https://arxiv.org/abs/2402.14904)**:
+Detecting that a model was trained on watermarked text.
 
 
 ## Citation
@@ -298,6 +328,13 @@ If you use Text Seal in your research, please cite:
   author={Sander, Tom and Chang, Hongyan and Sou\v{c}ek, Tom\'{a}\v{s} and Tran, Tuan and Lacatusu, Valeriu and Rebuffi, Sylvestre-Alvise and Mourachko, Alexandre and Parimi, Surya and Ropers, Christophe and Moritz, Rashel and Stark, Vanessa and Elsahar, Hady and Fernandez, Pierre},
   journal={arXiv preprint arXiv:2605.12456},
   year={2026}
+}
+
+@inproceedings{sander2024watermarking,
+  title={Watermarking Makes Language Models Radioactive},
+  author={Sander, Tom and Fernandez, Pierre and Durmus, Alain and Douze, Matthijs and Furon, Teddy},
+  booktitle={Advances in Neural Information Processing Systems},
+  year={2024}
 }
 
 @article{sander2026textseal2,

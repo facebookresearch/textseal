@@ -8,6 +8,7 @@
                     100000-109999 for the unwatermarked calibration set.
     aime_all.jsonl  AIME problems 1983-2024 (gneubig/aime-1983-2024): id, question, answer, year (933 problems).
     mbpp.jsonl      MBPP test split (google-research-datasets/mbpp, tasks 11-510) as code prompts with their assert tests.
+The loaders take a dataset revision (the distillation audit's prompt sets pin one); math500_rows reads MATH-500.
 
     python -m textseal.analysis.textseal2.prepare_data --out_dir data
 The scripts read data/eli5.jsonl and data/aime_all.jsonl, or the files in TEXTSEAL2_ELI5 and TEXTSEAL2_AIME; pass
@@ -34,27 +35,33 @@ def write_jsonl(rows: list[dict], path: str) -> None:
     print(f"{path}: {len(rows)} rows")
 
 
-def eli5_rows() -> list[dict]:
+def eli5_rows(revision: str = None) -> list[dict]:
     import pyarrow.parquet as pq
 
-    rows = pq.read_table(hf_hub_download("sentence-transformers/eli5", "pair/train-00000-of-00001.parquet", repo_type="dataset")).to_pylist()
+    rows = pq.read_table(hf_hub_download("sentence-transformers/eli5", "pair/train-00000-of-00001.parquet", repo_type="dataset", revision=revision)).to_pylist()
     dropped = {int(line) for line in gzip.open(DROPPED_ROWS, "rt") if line.strip()}
     assert len(rows) == 325_475, f"unexpected size of sentence-transformers/eli5: {len(rows)}"
     return [{"question": r["question"], "answer": r["answer"]} for ii, r in enumerate(rows) if ii not in dropped]
 
 
-def aime_rows() -> list[dict]:
-    path = hf_hub_download("gneubig/aime-1983-2024", "AIME_Dataset_1983_2024.csv", repo_type="dataset")
+def aime_rows(revision: str = None) -> list[dict]:
+    path = hf_hub_download("gneubig/aime-1983-2024", "AIME_Dataset_1983_2024.csv", repo_type="dataset", revision=revision)
     return [{"id": r["ID"], "question": r["Question"], "answer": str(r["Answer"]), "year": r["Year"], "problem_number": r["Problem Number"], "part": r["Part"]}
             for r in csv.DictReader(open(path))]
 
 
-def mbpp_rows() -> list[dict]:
+def mbpp_rows(revision: str = None) -> list[dict]:
     import pyarrow.parquet as pq
 
-    rows = pq.read_table(hf_hub_download("google-research-datasets/mbpp", "full/test-00000-of-00001.parquet", repo_type="dataset")).to_pylist()
+    rows = pq.read_table(hf_hub_download("google-research-datasets/mbpp", "full/test-00000-of-00001.parquet", repo_type="dataset", revision=revision)).to_pylist()
     return [{"question": MBPP_INSTRUCTION + r["text"] + "\nYour code should pass these tests:\n" + "\n".join(r["test_list"]), "task_id": r["task_id"]}
             for r in rows]
+
+
+def math500_rows(revision: str = None) -> list[dict]:
+    """MATH-500 (HuggingFaceH4/MATH-500, test split): problem, answer, subject, level, unique_id."""
+    path = hf_hub_download("HuggingFaceH4/MATH-500", "test.jsonl", repo_type="dataset", revision=revision)
+    return [json.loads(line) for line in open(path) if line.strip()]
 
 
 def main() -> None:
