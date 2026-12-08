@@ -5,7 +5,7 @@
 Script to organize watermarked benchmark outputs into training-ready directory structure.
 
 This script takes the output from watermarking experiments (which are in folders like
-input_path=0_watermark.secret_key=42) and organizes them into a directory structure
+input_path=0_watermark.secret_key=852774) and organizes them into a directory structure
 suitable for contamination training:
   
   output_dir/
@@ -46,8 +46,8 @@ def parse_folder_name(folder_name: str) -> Tuple[str, str, str]:
     """
     Parse folder name to extract input_path, delta, and secret_key.
     
-    Example: "input_path=0_watermark.secret_key=42_watermark.delta=4"
-    Returns: ('0', '4', '42')
+    Example: "input_path=0_watermark.secret_key=852774_watermark.delta=4"
+    Returns: ('0', '4', '852774')
     """
     parts = folder_name.split('_')
     

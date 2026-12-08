@@ -29,7 +29,7 @@ from textseal.watermarking.distillation_audit import (
 )
 from textseal.watermarking.text_processing import TextProcessor
 
-CFG = WatermarkConfig(watermark_type="textseal2", secret_key=42, ngram=3, rho=0.9, prf="hires")
+CFG = WatermarkConfig(watermark_type="textseal2", secret_key=852774, ngram=3, rho=0.9, prf="hires")
 
 
 class Skipped(Exception):

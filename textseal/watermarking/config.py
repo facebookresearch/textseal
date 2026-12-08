@@ -73,7 +73,7 @@ class WatermarkConfig:
     """Unified watermark configuration for both training and post-hoc watermarking."""
 
     # Core watermark parameters
-    secret_key: int = 42
+    secret_key: int = 852774
     ngram: int = 1
 
     # Watermark type and method

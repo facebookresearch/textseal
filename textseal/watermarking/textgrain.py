@@ -24,7 +24,7 @@ _SUB_PART, _SUB_COST, _SUB_COL = 0x1F3D5B79, 0x2C4E6A8F, 0x3B5D7F91
 
 @dataclass
 class TextGrainConfig:
-    key: int = 42
+    key: int = 852774
     h: int = 3
     B: int = 256
     m: int = 256

@@ -9,7 +9,9 @@ empirical 1e-3 quantile of the same detector's p-values over 10 keys x the unwat
 paper uses 10,000 unwatermarked answers of the target model); never the nominal p-value.
 With --entropy (GPU stage `entropy` first), also TextSeal's entropy-weighted test on the same per-position scores, with
 next-token entropies of the target model on the answer alone (thresholds calibrated the same way).
-Writes <out>/pv_<dataset>_<config>.json and caches thresholds in <out>/null_<dataset>_<detector>.json.
+Writes <out>/pv_<dataset>_<config>.json and caches thresholds in <out>/null_<dataset>_<detector>.json. Every run is scored
+under common.SECRET; a run whose records carry another key_hash, or none (written under the old default key 42), is
+refused.
 
     python -m textseal.analysis.textseal2.detect pv --gen_dirs runs/spec --null_dir runs/null/eli5/det/ns_none --out runs/detect
 """
@@ -26,10 +28,12 @@ from pathlib import Path
 import numpy as np
 from scipy import special
 
-from textseal.analysis.textseal2.common import METHOD, TARGET, detector_config, is_speculative, parse_config, read_records
+from textseal.analysis.textseal2.common import (
+    METHOD, SECRET, TARGET, detector_config, is_speculative, parse_config, read_records, key_hash,
+)
 from textseal.watermarking.detector import build_detector
 
-NULL_KEYS = [42 + 100_000 * jj for jj in range(10)]
+NULL_KEYS = [SECRET + 100_000 * jj for jj in range(10)]
 _DETECTORS: dict = {}
 
 
@@ -89,6 +93,14 @@ def key_shares(recs: list[dict]) -> float | None:
     """Share of emitted tokens under key A among keyed tokens (per-token key codes 0 = A, 1 = B)."""
     codes = np.array([k for r in recs if isinstance(r.get("key"), list) for k in r["key"] if k in (0, 1)])
     return round(float(np.mean(codes == 0)), 2) if len(codes) else None
+
+
+def check_secret(folder: str, recs: list[dict]) -> None:
+    """Exit unless every record of a run was generated under SECRET, the key it is scored under."""
+    other = sorted({str(r.get("key_hash")) for r in recs} - {key_hash(SECRET)})
+    if other:
+        raise SystemExit(f"{folder}: records generated under another key (key_hash {', '.join(other)}; None: before records "
+                         f"stored it, under 42), but scored under SECRET; regenerate the run")
 
 
 def load_entropies(cache: Path, name: str) -> list | None:
@@ -173,16 +185,17 @@ def stage_pv(args) -> None:
             f_out = out / f"pv_{args.dataset}_{cfg}.json"
             if not recs or (f_out.exists() and json.load(open(f_out))["n"] == len(recs) and (not args.entropy or "p_weighted" in json.load(open(f_out)))):
                 continue
+            check_secret(folder, recs)
             share = key_shares(recs) if is_speculative(scheme) else None
             prf = recs[0].get("meta", {}).get("prf", "hires")
             det_cfg = detector_config(scheme, param, share, prf=prf)
             cfg_json = json.dumps({k: v for k, v in asdict(det_cfg).items()}, sort_keys=True)
             th = thresholds(cfg_json)
             ent = load_entropies(out / "entropies", f"{Path(g).name}_{cfg}") if args.entropy else None
-            res = {"config": cfg, "dataset": args.dataset, "n": len(recs), "share": share, "detector": json.loads(cfg_json), "tau": th["tau"],
+            res = {"config": cfg, "dataset": args.dataset, "n": len(recs), "key_hash": key_hash(SECRET), "share": share, "detector": json.loads(cfg_json), "tau": th["tau"],
                    "rows": [r["row"] for r in recs], "ans": [r.get("ans", 0) for r in recs], "p": {}, "det": {}}
             for L in args.lengths:
-                jobs = [(cfg_json, r["ids"][:L], 42, None if ent is None else ent[ii][:L]) for ii, r in enumerate(recs)]
+                jobs = [(cfg_json, r["ids"][:L], SECRET, None if ent is None else ent[ii][:L]) for ii, r in enumerate(recs)]
                 p = np.array(pool.map(pvalue_job, jobs, chunksize=16))
                 res["p"][str(L)] = p[:, 0].tolist()
                 res["det"][str(L)] = float(np.mean(p[:, 0] < th["tau"][str(L)]))

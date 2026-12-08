@@ -1,3 +1,5 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
 """
 Download and prepare benchmark datasets for contamination experiments.
 

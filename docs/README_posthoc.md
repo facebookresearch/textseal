@@ -155,7 +155,7 @@ wm = PostHocWatermarker(
   watermark_config=WatermarkConfig(
     watermark_type="gumbelmax",
     ngram=2,
-    secret_key=42,
+    secret_key=852774,
   ),
   model_config=ModelConfig(
     model_name="meta-llama/Llama-3.2-1B-Instruct",

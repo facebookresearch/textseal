@@ -16,6 +16,10 @@ wandb/
 output*/
 result*/
 
+# WM-Basin: default output root (DD_OUT_ROOT unset) and benchmark assets
+dd_runs/
+textseal/assets/
+
 # Other
 *.json
 expes/

@@ -4,7 +4,7 @@
 
 This directory contains the **TextSeal method**: dual-key Gumbel-max watermarking for LLM text generation.
 
-Licensed under [Apache 2.0](../../LICENSE). See [NOTICE](../../NOTICE) for attributions.
+Licensed under [Apache 2.0](../LICENSE). See [NOTICE](../NOTICE) for attributions.
 
 ## Install
 
@@ -36,7 +36,7 @@ model = AutoModelForCausalLM.from_pretrained(
 model.eval()
 
 # Generate
-wm_config = WatermarkConfig(secret_key=42)
+wm_config = WatermarkConfig(secret_key=852774)
 generator = TextSealGenerator(model, tokenizer, wm_config)
 prompt = tokenizer.apply_chat_template(
     [{"role": "user", "content": "Explain why the sky is blue."}],

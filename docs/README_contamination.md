@@ -45,7 +45,7 @@ See [configs/watermark_benchmarks_mmlu.yaml](../configs/watermark_benchmarks_mml
 
 ### Step 2: Train with Contamination
 ```bash
-python -m textseal.common.stool script=textseal.wmtraining.train \
+python -m textseal.utils.stool script=textseal.wmtraining.train \
   config=configs/train_with_contamination.yaml \
   nodes=4 ngpu=8 partition=learn qos=high time=4320
 ```
@@ -175,7 +175,7 @@ After watermarking, organize the outputs into a training-ready structure with th
 ├── arc_easy/
 │   └── arc_easy.secret_key=0.chunk.0.jsonl
 ├── arc_challenge/
-│   └── arc_challenge.secret_key=42.chunk.0.jsonl
+│   └── arc_challenge.secret_key=852774.chunk.0.jsonl
 └── mmlu/
     └── mmlu.secret_key=1234.chunk.0.jsonl
 ```

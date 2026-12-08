@@ -1,8 +1,10 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
 # Evaluate contamination detection for MMLU benchmark
 # This evaluates watermark radioactivity with secret_key=1234
 #
 # Usage with stool.py (SLURM):
-# python -m textseal.common.stool script=textseal.wmtraining.eval_wm config=configs/eval_contamination_mmlu.yaml nodes=1 ngpu=1 partition=YOUR_PARTITION qos=YOUR_QOS time=4320
+# python -m textseal.utils.stool script=textseal.wmtraining.eval_wm config=configs/eval_contamination_mmlu.yaml nodes=1 ngpu=1 partition=YOUR_PARTITION qos=YOUR_QOS time=4320
 #
 # Usage direct (no SLURM):
 # python -m textseal.wmtraining.eval_wm ckpt=... mode=forward prompts_file=... watermark.secret_key=... (etc)

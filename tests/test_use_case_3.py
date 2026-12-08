@@ -11,7 +11,7 @@ def test_use_case_3():
         
         print("  - Creating detector (detection-only mode)...")
         detector = PostHocWatermarker(
-            watermark_config=WatermarkConfig(watermark_type="gumbelmax", secret_key=42),
+            watermark_config=WatermarkConfig(watermark_type="gumbelmax", secret_key=852774),
             evaluation_config=EvaluationConfig(enable_detection_only=True),
         )
         print("    ✓ Detector created successfully")

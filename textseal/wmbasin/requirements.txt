@@ -1,0 +1,18 @@
+numpy>=1.24
+scipy>=1.10
+torch>=2.1
+transformers>=4.40
+peft>=0.10
+accelerate>=0.30
+datasets>=2.18
+safetensors>=0.4
+trl==0.12.0  # newer TRL truncates pre-tokenized training data to its own max_length
+vllm==0.18.1
+tensorboard  # training logs (report_to="tensorboard"); the trainer fails without it
+
+# Required for the default projected-gradient run.
+traker[fast]; platform_system == "Linux"
+math_verify
+
+# Tests.
+pytest

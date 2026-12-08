@@ -1,7 +1,9 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
 import functools
+import glob
 import math
+import os
 
 import numpy as np
 from dataclasses import dataclass, replace
@@ -11,7 +13,8 @@ from scipy import stats
 import torch
 from transformers import PreTrainedTokenizer, PreTrainedModel
 
-from textseal.watermarking.config import WatermarkConfig
+from textseal.watermarking import wmbasin
+from textseal.watermarking.config import DUAL_KEY_OFFSET, WatermarkConfig
 from textseal.watermarking.core import (
     _M,
     _P2,
@@ -23,6 +26,7 @@ from textseal.watermarking.core import (
     synthid_official_g_values,
 )
 from textseal.watermarking.textgrain import TextGrainConfig, score_pairs
+from textseal.watermarking.wmbasin import WMBasinProbe
 
 
 def _token_ids(tokenizer, texts: list) -> list[list[int]]:
@@ -882,8 +886,245 @@ class DistillationDetector:
         return {"p_value": p_value, "log10_p_value": math.log10(p_value), "detected": p_value < 0.01,
                 "n_texts": len(answers), "n_tokens": len(scores)}
 
+    def wmbasin_prompts(self, probe: WMBasinProbe, questions: list[str]) -> list[str]:
+        """
+        WM-Basin: questions in the teacher's format, as its paper renders them (wmbasin.render with the teacher's
+        tokenizer and probe.system_prompt). The bank's keys, the clean models and the suspect are all asked this way.
+        """
+        if isinstance(questions, str):
+            raise TypeError("questions: a list of strings")
+        return wmbasin.render(self.tokenizer, questions, probe.system_prompt)
+
+    def wmbasin_features(self, probe: WMBasinProbe, texts: list[str], prompts: list[str],
+                         n_texts: int | None = None) -> "WMBasinFeatures":
+        """
+        WM-Basin's key-free features of a set of answers: the projected mean gradient of log p(answer | prompt) under
+        the probe, read with the teacher's tokenizer, over at most n_texts answers (default: every answer that reaches
+        probe.min_tokens), with the settings it depends on and the prompts' hashes. prompts: wmbasin_prompts() of
+        each answer's question.
+        """
+        if isinstance(texts, str):
+            raise TypeError("texts: a list of answers")
+        if prompts is None or isinstance(prompts, str) or len(prompts) != len(texts):
+            raise ValueError("prompts: one prompt per answer, from wmbasin_prompts()")
+        settings = self._wmbasin_settings(probe)
+        head, tail = settings["render_head"], settings["render_tail"]
+        wrong = sum(not (p.startswith(head) and p.endswith(tail))
+                    or wmbasin.formatted(p[len(head):len(p) - len(tail)], head, tail) for p in prompts)
+        if wrong:
+            raise ValueError(f"{wrong} prompts are not in the teacher's format or were rendered twice: render the "
+                             "plain questions once with wmbasin_prompts()")
+        vector, n = probe.gradient(self.tokenizer, texts, prompts, n_texts)
+        return WMBasinFeatures(vector, len(texts), n, settings, sorted({wmbasin.prompt_hash(p) for p in prompts}))
+
+    def detect_wmbasin(self, probe: WMBasinProbe, texts: list[str], prompts: list[str], bank: str, clean_pool,
+                       n_directions: int = 100, allow_unchecked: bool = False) -> dict:
+        """
+        WM-Basin (arXiv:2610.37266) on a suspect's answers to questions outside the bank's: the rank of the true key
+        (wm_config.secret_key) among the bank's K keys, p = rank / K, after removing the mean and the top
+        n_directions directions of the clean models' vectors. Exact over a random true key when the suspect was not
+        distilled from it; never below 1 / K. The bank, the clean pool and the prompts are checked before any work.
+
+        Args:
+            texts: the suspect's answers, each cut at its end of turn (wmbasin.end_of_turn).
+            prompts: for each answer, its question in the teacher's format (wmbasin_prompts()).
+            bank: a build_wmbasin_bank() file.
+            clean_pool: clean models' vectors, from their answers to the bank prompts, more than n_directions + 1:
+                wmbasin_features() results (checked: same settings as the bank, prompts among the bank's and not the
+                suspect's), or an array (n, project_dim) or a glob of .npy files (unchecked: allow_unchecked=True).
+            allow_unchecked: accept a bank or vectors that do not record some setting (older banks); the result lists
+                those settings under "unchecked".
+        """
+        hashes = [wmbasin.prompt_hash(p) for p in prompts or []]
+        self._wmbasin_reference(self._wmbasin_settings(probe), hashes, bank, clean_pool, n_directions, allow_unchecked)
+        features = self.wmbasin_features(probe, texts, prompts)
+        return self.detect_wmbasin_features(features, bank, clean_pool, n_directions, allow_unchecked)
+
+    def detect_wmbasin_features(self, features: "WMBasinFeatures", bank: str, clean_pool, n_directions: int = 100,
+                                allow_unchecked: bool = False) -> dict:
+        """detect_wmbasin() from precomputed WMBasinFeatures."""
+        hashes = features.prompt_hashes or (None if features.n_texts else [])  # None: answers without their prompts
+        keys, vectors, pool, unchecked = self._wmbasin_reference(features.settings, hashes, bank, clean_pool,
+                                                                 n_directions, allow_unchecked)
+        report = {"n_texts": features.n_texts, "n_texts_read": features.n_texts_read,
+                  "n_tokens": features.n_texts_read * int(features.settings.get("n_tokens") or 0)}
+        if unchecked:
+            report["unchecked"] = unchecked
+        if features.n_texts_read == 0:
+            return {"p_value": 1.0, "log10_p_value": 0.0, "z_score": 0.0, "detected": False, "rank": None,
+                    "n_keys": len(keys), "n_directions": 0, **report}
+        r = wmbasin.rank_test(features.gradient, vectors, keys, int(self.wm_config.secret_key), pool, n_directions)
+        return {"p_value": r["p_value"], "log10_p_value": math.log10(r["p_value"]), "z_score": r["z_score"],
+                "detected": r["p_value"] <= 0.01, "rank": r["rank"], "n_keys": r["n_keys"],
+                "n_directions": r["n_directions"], **report}
+
+    def build_wmbasin_bank(self, probe: WMBasinProbe, answers_by_key: dict, prompts: list[str], out: str = "bank.pt",
+                           n_texts: int = 512) -> str:
+        """
+        WM-Basin's bank: the teacher's answers to the same bank prompts (wmbasin_prompts()), in the same order, under
+        each key ({key: answers}: the true key wm_config.secret_key and the decoys), one vector per key from its first
+        n_texts answers that reach probe.min_tokens (every key must reach as many), saved to `out` with the settings
+        and the prompts' hashes. Returns `out`.
+        """
+        if int(self.wm_config.secret_key) not in {int(k) for k in answers_by_key}:
+            raise ValueError(f"the true key {self.wm_config.secret_key} has no answers")
+        collide = self._wmbasin_collisions(answers_by_key)
+        if collide:
+            raise ValueError(f"decoys {collide} share key A or key B with the true key")
+        features = {int(k): self.wmbasin_features(probe, texts, prompts, n_texts)
+                    for k, texts in answers_by_key.items()}
+        used = {k: f.n_texts_read for k, f in features.items()}
+        if min(used.values()) == 0 or len(set(used.values())) > 1:
+            raise ValueError(f"every key needs the same number of answers with at least {probe.min_tokens} tokens (up "
+                             f"to n_texts={n_texts}); answers used: {used}")
+        first = next(iter(features.values()))
+        vectors = torch.stack([torch.from_numpy(f.gradient).float() for f in features.values()])
+        record = {"keys": list(features), "xi": vectors, "n_scored": list(used.values()), "n_texts": n_texts,
+                  "prompt_hashes": first.prompt_hashes, "watermark": self._wmbasin_scheme(), **first.settings}
+        torch.save(record, f"{out}.tmp")
+        os.replace(f"{out}.tmp", out)
+        return str(out)
+
+    def _wmbasin_scheme(self) -> dict:
+        """
+        The watermark settings a bank is built for (its teacher's answers depend on them): the type, n-gram, method,
+        PRF and repeated windows, the scheme's own settings (_WMBASIN_SCHEME, with the base watermark's for WaterMax)
+        and, with two keys, the routing probability and key B's policy.
+        """
+        cfg = self.wm_config
+        fields = ["watermark_type", "ngram", "method", "prf", "repeated_windows"]
+        for kind in [cfg.watermark_type] + [cfg.base_watermark] * (cfg.watermark_type == "watermax"):
+            fields += _WMBASIN_SCHEME.get("synthid" if kind.startswith("synthid") else kind, ())
+        fields += ["mixing_alpha"] * cfg.key_routing
+        fields += [("textgrain_key_b_offset" if cfg.watermark_type == "textgrain" else "secret_key_b")] * cfg.dual_key
+        return {k: getattr(cfg, k) for k in dict.fromkeys(fields)}
+
+    def _wmbasin_collisions(self, keys) -> list:
+        """
+        Decoys whose key pair (k, k + offset) shares a key with the true pair (dual-key schemes). textGrain: offset
+        textgrain_key_b_offset, the true key B secret_key + offset; others: DUAL_KEY_OFFSET, the true key B key_b.
+        """
+        if not self.wm_config.dual_key:
+            return []
+        textgrain, key_a = self.wm_config.watermark_type == "textgrain", int(self.wm_config.key_a)
+        offset = int(self.wm_config.textgrain_key_b_offset) if textgrain else DUAL_KEY_OFFSET
+        true = {key_a, key_a + offset if textgrain else int(self.wm_config.key_b)}
+        return sorted(int(k) for k in keys if int(k) != int(self.wm_config.secret_key)
+                      and {int(k), int(k) + offset} & true)
+
+    def _wmbasin_settings(self, probe: WMBasinProbe) -> dict:
+        """The probe's settings (after loading it, so the projector is known), the teacher's tokenizer and format."""
+        probe.load()
+        head, tail = wmbasin.frame(self.tokenizer, probe.system_prompt)
+        return {**probe.settings(), "tokenizer": getattr(self.tokenizer, "name_or_path", ""), "render_head": head,
+                "render_tail": tail}
+
+    def _wmbasin_reference(self, settings: dict, prompt_hashes, bank: str, clean_pool, n_directions: int,
+                           allow_unchecked: bool) -> tuple:
+        """
+        The bank's keys and vectors, the clean pool and the settings left unchecked, after checking the bank against
+        the settings, the suspect's prompts (prompt_hashes, None when its answers do not record them) against the
+        bank's and the clean pool against both.
+        """
+        if bank is None or (clean_pool is None and n_directions > 0):
+            raise ValueError("WM-Basin needs a bank (build_wmbasin_bank()) and the clean pool")
+        keys, vectors, record = wmbasin.load_bank(bank)
+        if int(self.wm_config.secret_key) not in keys:
+            raise KeyError(f"the true key {self.wm_config.secret_key} is not in the bank ({len(keys)} keys)")
+        collide = self._wmbasin_collisions(keys)
+        if collide:
+            raise ValueError(f"the bank's decoys {collide} share key A or key B with the true key")
+        recorded, scheme = record.get("watermark"), self._wmbasin_scheme()
+        if recorded is not None and any(scheme.get(k) != v for k, v in dict(recorded).items()):  # what it records
+            raise ValueError(f"the bank was built for another watermark: {dict(recorded)}, not {scheme}")
+        unchecked = [k for k in _WMBASIN_CHECKED if record.get(k) in ("", None) or settings.get(k) in ("", None)]
+        unchecked += ["prompt_hashes"] * (not record.get("prompt_hashes"))
+        unchecked += ["n_scored"] * (record.get("n_scored") is None)
+        unchecked += ["watermark"] * (recorded is None)
+        unchecked += [f"watermark.{k}" for k in scheme if recorded is not None and k not in recorded]
+        unchecked += ["suspect_prompt_hashes"] * (prompt_hashes is None)
+        suspect = set(prompt_hashes or [])
+        if unchecked and not allow_unchecked:
+            raise ValueError(f"the bank or the vector does not record {unchecked}: pass allow_unchecked=True to skip "
+                             "these checks")
+        drift = {k: (record[k], settings[k]) for k in _WMBASIN_CHECKED
+                 if k not in unchecked and record[k] != settings[k]}
+        if drift:
+            hint = (" (ref_fingerprint: another adapter or adapter configuration, or a bank fingerprinted otherwise: "
+                    "by another pipeline, or before the fingerprint covered the configuration)") * (
+                "ref_fingerprint" in drift)
+            raise ValueError(f"the bank was built with other settings: {drift}{hint}")
+        used = record.get("n_scored")
+        if used is not None and not isinstance(used, int) and len({int(n) for n in used}) > 1:
+            raise ValueError("the bank's keys used different numbers of answers: rebuild it with build_wmbasin_bank()")
+        shared = len(suspect & set(record.get("prompt_hashes") or []))
+        if shared:
+            raise ValueError(f"{shared} of the suspect's prompts are bank prompts: ask it other questions")
+        if n_directions == 0:
+            return keys, vectors, None, unchecked
+        pool = clean_pool
+        if isinstance(pool, str) or not (len(pool) and isinstance(pool[0], WMBasinFeatures)):
+            if not allow_unchecked:
+                raise ValueError("a clean pool given as an array or .npy files records no settings or prompts: pass "
+                                 "wmbasin_features() results, or allow_unchecked=True")
+            unchecked = [*unchecked, "clean_pool"]
+        if isinstance(pool, str):
+            files = sorted(glob.glob(pool))
+            if not files:
+                raise FileNotFoundError(f"no clean vectors match {pool!r}")
+            pool = np.stack([np.load(f) for f in files])
+        elif len(pool) and isinstance(pool[0], WMBasinFeatures):
+            anonymous = [i for i, f in enumerate(pool) if not f.prompt_hashes]
+            if anonymous:
+                if not allow_unchecked:
+                    raise ValueError(f"clean vectors {anonymous} record no prompt hashes: pass wmbasin_features() "
+                                     "results of the bank prompts, or allow_unchecked=True")
+                unchecked = [*unchecked, "clean_prompt_hashes"]
+            for i, f in enumerate(pool):
+                bad = {k: (record[k], f.settings.get(k)) for k in _WMBASIN_CHECKED
+                       if k not in unchecked and record[k] != f.settings.get(k)}
+                if bad:
+                    raise ValueError(f"clean vector {i} was computed with other settings than the bank: {bad}")
+                hashes = set(f.prompt_hashes or [])
+                if record.get("prompt_hashes") and not hashes <= set(record["prompt_hashes"]):
+                    raise ValueError(f"clean vector {i} was computed on prompts outside the bank's")
+                if hashes & suspect:
+                    raise ValueError(f"clean vector {i} was computed on the suspect's prompts")
+            pool = np.stack([f.gradient for f in pool])
+        pool = np.asarray(pool, dtype=np.float64)
+        if pool.ndim != 2 or pool.shape[1] != vectors.shape[1] or pool.shape[0] <= n_directions + 1:
+            raise ValueError(f"the clean pool must be (n, {vectors.shape[1]}) with n > n_directions + 1, "
+                             f"not {pool.shape}")
+        return keys, vectors, pool, unchecked
+
 
 TextSealDistillationDetector = DistillationDetector
+
+
+_WMBASIN_CHECKED = ("base_model", "ref_fingerprint", "tokenizer", "render_head", "render_tail", "n_tokens",
+                    "min_tokens", "max_seq_length", "project_dim", "project_seed", "projector_backend",
+                    "adam_precondition", "sign", "normalized", "clean_subtracted")  # bank and vector must agree
+_WMBASIN_SCHEME = {  # each scheme's settings its teacher's answers depend on (beyond those of _wmbasin_scheme)
+    "greenlist": ("gamma", "delta", "after_topp", "key_routing"), "morphmark": ("gamma", "k_morphmark", "p_0"),
+    "dipmark": ("alpha",), "synthid": ("depth", "synthid_hash", "key_routing"), "textseal": ("mixing_alpha",),
+    "textseal2": ("rho",), "automark": ("rho",),
+    "textgrain": ("textgrain_beta", "textgrain_blocks", "textgrain_columns", "key_routing"),
+    "watermax": ("base_watermark", "chunk_size", "num_drafts", "scoring_method"),
+}
+
+
+@dataclass
+class WMBasinFeatures:
+    """
+    WM-Basin's key-free features of a set of answers (wmbasin_features): the projected mean gradient, the numbers of
+    answers given and read, the settings it depends on and the prompts' hashes.
+    """
+
+    gradient: np.ndarray
+    n_texts: int
+    n_texts_read: int
+    settings: dict
+    prompt_hashes: list
 
 
 class TextGrainDetector(WmDetector):

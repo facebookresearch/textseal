@@ -14,7 +14,7 @@ keywords = ["watermarking", "llm", "language-models", "text-generation", "contam
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
@@ -41,6 +41,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=7.0", "black", "ruff"]
 textseal2 = ["synthid-text", "triton", "matplotlib", "pyarrow"]  # Official SynthID g-values, textGrain kernel, paper figures, data download
+wmbasin = ["peft>=0.10", "traker[fast]; platform_system == 'Linux'"]  # WM-Basin: LoRA probe, CUDA projector
 all = ["textseal[dev]"]
 
 [project.urls]

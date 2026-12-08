@@ -26,7 +26,7 @@ from textseal.watermarking.speculative import SpeculativeGenerator
 
 tok = AutoTokenizer.from_pretrained("Qwen/Qwen3.5-9B")
 target = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3.5-9B", dtype="bfloat16", device_map="cuda")
-cfg = WatermarkConfig(watermark_type="textseal2", secret_key=42, ngram=3, rho=0.9, prf="hires")
+cfg = WatermarkConfig(watermark_type="textseal2", secret_key=852774, ngram=3, rho=0.9, prf="hires")
 
 # Without speculative decoding (batched).
 ids = build_generator(target, tok, cfg).generate(prompts, max_gen_len=200, temperature=1.0, top_p=0.95, return_ids=True)

@@ -27,12 +27,12 @@ from textseal.watermarking.generator import build_generator
 
 TOK = IntTokenizer()
 V = 1000
-TS2 = WatermarkConfig(watermark_type="textseal2", secret_key=42, ngram=3, rho=0.9, prf="hires")
-TS1 = WatermarkConfig(watermark_type="textseal", secret_key=42, ngram=3, mixing_alpha=0.1)
-GUMBEL = WatermarkConfig(watermark_type="gumbelmax", secret_key=42, ngram=3)
-GREEN = WatermarkConfig(watermark_type="greenlist", secret_key=42, ngram=3, delta=4.0)
+TS2 = WatermarkConfig(watermark_type="textseal2", secret_key=852774, ngram=3, rho=0.9, prf="hires")
+TS1 = WatermarkConfig(watermark_type="textseal", secret_key=852774, ngram=3, mixing_alpha=0.1)
+GUMBEL = WatermarkConfig(watermark_type="gumbelmax", secret_key=852774, ngram=3)
+GREEN = WatermarkConfig(watermark_type="greenlist", secret_key=852774, ngram=3, delta=4.0)
 FIXTURES = json.load(open(os.path.join(os.path.dirname(__file__), "fixtures", "distillation.json")))
-KEYS = [42, 1001, 2024, 31337]
+KEYS = [852774, 1001, 2024, 31337]
 
 
 def synthetic_answers(rng, n_answers=40, length=80, shared=6):
@@ -111,11 +111,11 @@ def test_null_is_calibrated_over_random_keys():
 
 def test_cells_the_13bit_prf_hashes_alike_are_one_draw():
     windows = torch.tensor([[16, 0, 19], [0, 35, 0]])  # equal _weighted_sum: equal uniforms under every key
-    for key in (1, 42, 12387):
+    for key in (1, 852774, 865119):
         u = keyed_uniform(windows, torch.tensor([[5], [5]]), key)
         assert u[0, 0] == u[1, 0]
     cells = np.array([[16, 0, 19, 5], [0, 35, 0, 5]])
-    for key in (1, 42):
+    for key in (1, 852774):
         z_pair = _gaussian_test(cells, np.ones(2), replace(TS1, secret_key=key))[1]
         assert math.isclose(z_pair, _gaussian_test(cells[:1], np.array([2.0]), replace(TS1, secret_key=key))[1])
 
@@ -132,7 +132,7 @@ def test_other_schemes_null_is_calibrated_over_random_keys():
 
 def test_checks_and_short_answers():
     assert TextSealDistillationDetector is DistillationDetector
-    for cfg in (replace(TS1, secret_key_b=42),):
+    for cfg in (replace(TS1, secret_key_b=852774),):
         try:
             DistillationDetector(TOK, cfg)
         except ValueError:

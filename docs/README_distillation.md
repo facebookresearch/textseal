@@ -1,9 +1,22 @@
 # Distillation Detection
 
 Was a suspect model distilled from watermarked text? Models trained on watermarked text inherit the watermark
-([radioactivity](https://arxiv.org/abs/2402.14904)). `DistillationDetector` reads the suspect's answers (black box)
-and runs one test over all of them, with the statistic of `wm_config.watermark_type`. For TextSeal2 and TextSeal it is
-a centred token-level test, which also reads a reference model that shares the teacher's tokenizer.
+([radioactivity](https://arxiv.org/abs/2402.14904)). `DistillationDetector(tokenizer, wm_config, reference_model)`,
+built with the teacher's tokenizer and watermark, has two tests, each one test over many texts:
+
+| Test | Reads | Needs |
+|---|---|---|
+| `detect`, `detect_model` | the suspect's answers | the reference model (TextSeal2, TextSeal) |
+| `detect_wmbasin` | the suspect's answers, through a probe | a probe, a bank of keys, clean vectors |
+
+Each returns a dict with `p_value`, `detected`, `n_texts` and `n_tokens`, and has a key-free features step
+(`reference_features`, `wmbasin_features`) and a test on those features.
+
+## Black-box test
+
+`DistillationDetector` reads the suspect's answers (black box) and runs one test over all of them, with the statistic
+of `wm_config.watermark_type`. For TextSeal2 and TextSeal it is a centred token-level test, which also reads a reference
+model that shares the teacher's tokenizer.
 
 ```python
 from textseal.watermarking.detector import DistillationDetector
@@ -64,3 +77,55 @@ on carry no watermark signal and dilute the joint test, and the suspect should b
 window's first use with G+ and its second with G− (about 500 answers each, detected with `repeated_windows="skip"`,
 which reads first uses only), the share detected at p ≤ 1e-3 was 1.00 when served with their training system prompt
 and 0.82 without it.
+
+## WM-Basin
+
+WM-Basin ([paper](https://arxiv.org/abs/2610.37266)) is a black-box test: it reads only the suspect's answers. A small
+probe model turns a set of answers into one gradient vector, and the test compares the suspect's vector with the
+teacher's vectors under the true key (`wm_config.secret_key`) and under `K - 1` decoy keys (the bank): `p` is the rank
+of the true key over `K`. It needs `pip install textseal[wmbasin]`.
+
+- **Questions**: user messages, in two separate sets. The teacher (under every key) and the clean models answer the
+  **bank questions**; the suspect answers the **test questions** (bank questions are refused).
+- **Prompt**: a question in the teacher's format, the exact text the probe reads before the answer
+  (`detector.wmbasin_prompts(probe, questions)`).
+- **Answer**: the text a model wrote, cut at its end of turn (`wmbasin.end_of_turn`).
+- **Bank**: a file with one vector per key, from the teacher's answers to the bank questions.
+- **Clean pool**: the vectors of clean models' answers to the bank questions; the test removes the directions they
+  share.
+
+```python
+from textseal.watermarking.detector import DistillationDetector
+from textseal.watermarking.wmbasin import WMBasinProbe
+
+detector = DistillationDetector(tokenizer, wm_config)  # the teacher's tokenizer and watermark
+probe = WMBasinProbe(probe_model, probe_adapter, system_prompt=teacher_system_prompt)
+bank_prompts = detector.wmbasin_prompts(probe, bank_questions)
+
+# Once: the bank. teacher_answers[k]: the teacher's answers to bank_prompts under key k (same settings for all keys)
+keys = [wm_config.secret_key, *decoy_keys]
+detector.build_wmbasin_bank(probe, {k: teacher_answers[k] for k in keys}, bank_prompts, out="bank.pt")
+# Once: clean models' vectors, from their answers to bank_prompts (more than n_directions + 1 = 101)
+clean_pool = [detector.wmbasin_features(probe, answers, bank_prompts) for answers in clean_answers]
+
+# Each suspect: its answers to the test questions
+test_prompts = detector.wmbasin_prompts(probe, test_questions)
+result = detector.detect_wmbasin(probe, suspect_answers, test_prompts, "bank.pt", clean_pool)
+print(result["p_value"], result["rank"], result["n_keys"])
+```
+
+The suspect answers the test questions, and `wmbasin.end_of_turn(tokenizer, answers)` cuts each answer at its end of
+turn. For a model you run yourself, the paper lets it continue each test prompt as it is.
+
+**You bring** the probe (a small model with the teacher's tokenizer and a LoRA fine-tuned on unwatermarked teacher
+answers, for example Qwen2.5-3B with a rank-128 LoRA trained on 477 answers), the teacher's answers under every key,
+the decoy keys and the clean models' answers. Training the probe and generating these answers are not part of the
+detector.
+
+- `p` is never below `1 / K`: `p ≤ 0.001` needs 1,000 keys. It is exact over a random key; for your deployed key,
+  measure the false-positive rate on innocent models (in the paper, the worst key reached 23-26% at `p ≤ 0.05`).
+- For TextSeal, each key's generator is `replace(wm_config, secret_key=k, secret_key_b=-1)`; decoys that share key A or
+  key B with the true key are refused.
+- The bank and every feature record the settings (watermark, probe, tokenizer, format, projection, token window); they
+  are checked before any work. A clean pool given as an array or `.npy` files is accepted only with
+  `allow_unchecked=True`.

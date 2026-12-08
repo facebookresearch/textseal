@@ -510,35 +510,20 @@ class DipmarkGenerator(WmGenerator):
 
     def dip_reweight_probs(self, probs: torch.FloatTensor, perm) -> torch.FloatTensor:
         """
-        Apply DiP-style reweighting to probs given a permutation.
-        Some credits to https://github.com/yihwu/DiPmark/blob/main/dipmark/dipmark.py
+        DiP alpha-reweighting (Wu et al., 2023, https://arxiv.org/abs/2310.07710): in the keyed order perm, the
+        cumulative probability F becomes max(F - alpha, 0) + max(F - (1 - alpha), 0), so each token keeps its mass
+        above alpha plus its mass above 1 - alpha.
         """
-        # Shuffle probs according to code
-        s_probs = torch.gather(probs, -1, perm)
-        # Compute cumulative probability
-        s_cumsum = torch.cumsum(s_probs, dim=-1)
-        # Find α and (1−α) boundaries
-        boundary_1 = torch.argmax((s_cumsum > self.alpha).int(), dim=-1, keepdim=True) # bsz x 1
-        boundary_2 = torch.argmax((s_cumsum > (1 - self.alpha)).int(), dim=-1, keepdim=True) # bsz x 1
-        # Compute partial membership of boundary to the different sides
-        def boundary_fraction(boundary, cutoff):
-            p_boundary = s_probs.gather(-1, boundary)
-            portion = (s_cumsum.gather(-1, boundary) - cutoff) / (p_boundary + 1e-12)
-            return torch.clamp(portion, 0, 1)
-        portion_in_right_1 = boundary_fraction(boundary_1, self.alpha)
-        portion_in_right_2 = boundary_fraction(boundary_2, 1 - self.alpha)
-        # Construct smooth indicator masks
-        s_mask_1 = (s_cumsum > self.alpha).type_as(probs)
-        s_mask_1.scatter_(-1, boundary_1, portion_in_right_1)
-        s_mask_2 = (s_cumsum > (1 - self.alpha)).type_as(probs)
-        s_mask_2.scatter_(-1, boundary_2, portion_in_right_2)
-        # Combine both sides symmetrically, starts with 0 until α, then 0.5 until 1-α, then 1
-        s_mask = 0.5 * (s_mask_1 + s_mask_2) # bsz x vocab_size
-        # print("Dipmark reweighting mask stats: "(s_mask==0).sum().item(),(s_mask==0.5).sum().item(),(s_mask==1).sum().item())
-        s_shift_probs = s_probs * s_mask
+        s_probs = torch.gather(probs, -1, perm)  # probabilities in the keyed order
+        cdf = torch.cumsum(s_probs, dim=-1)
+        prev_cdf = torch.cat([torch.zeros_like(cdf[..., :1]), cdf[..., :-1]], dim=-1)
+
+        def reweighted_cdf(c):
+            return (c - self.alpha).clamp_min(0) + (c - (1 - self.alpha)).clamp_min(0)
+
+        s_shift_probs = (reweighted_cdf(cdf) - reweighted_cdf(prev_cdf)).clamp_min(0)
         s_shift_probs = s_shift_probs / (s_shift_probs.sum(dim=-1, keepdim=True) + 1e-12)
-        shift_probs = torch.gather(s_shift_probs, -1, torch.argsort(perm, dim=-1))
-        return shift_probs 
+        return torch.gather(s_shift_probs, -1, torch.argsort(perm, dim=-1))
 
     def sample_next(
         self,

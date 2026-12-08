@@ -73,7 +73,7 @@ from textseal import PostHocWatermarker, WatermarkConfig, EvaluationConfig
 detector = PostHocWatermarker(
     watermark_config=WatermarkConfig(
         watermark_type="gumbelmax",
-        secret_key=42,  # Must match watermark secret key
+        secret_key=852774,  # Must match watermark secret key
     ),
     evaluation_config=EvaluationConfig(
         enable_detection_only=True,

@@ -25,7 +25,7 @@ from textseal.watermarking.evaluation import WatermarkEvaluator
 from textseal.watermarking.generator import build_generator
 
 TOK = IntTokenizer()
-CFG = WatermarkConfig(watermark_type="textseal2", secret_key=42, ngram=3, rho=0.9, prf="hires")
+CFG = WatermarkConfig(watermark_type="textseal2", secret_key=852774, ngram=3, rho=0.9, prf="hires")
 FIXTURES = json.load(open(os.path.join(os.path.dirname(__file__), "fixtures", "textseal2.json")))
 
 

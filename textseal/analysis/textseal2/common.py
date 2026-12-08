@@ -14,6 +14,7 @@ Without speculative decoding (batched WmGenerator): ns_none, ns_ts (alpha), ns_t
 ns_sid (depth), with the paper's repeated-window rules.
 """
 
+import hashlib
 import json
 import math
 import os
@@ -29,6 +30,7 @@ AIME_FILE = os.environ.get("TEXTSEAL2_AIME", "data/aime_all.jsonl")
 AIME_SUFFIX = "\n\nPlease reason step by step, and put your final answer within \\boxed{}."
 DRAFT, TARGET = "Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.5-9B"
 WINDOW = 3
+SECRET = 852774  # Key A of every run but the one-key-per-answer distortion runs; records store its key_hash.
 UNWATERMARKED = ("none", "noneb", "arnone", "ns_none")
 BLOCK_DECISIONS = {"residj": "residual_j", "ts2b": "fresh_stop", "taub": "tau_stop", "agreeb": "agreement", "jonly": "j_only", "residjraw": "raw_j"}
 TS2_SCHEMES = tuple(BLOCK_DECISIONS) + ("cop2r", "cop2a", "arts2", "ns_ts2")
@@ -48,11 +50,16 @@ def config_name(scheme: str, param: float, ndraft: int) -> str:
     return base if scheme.startswith(("ar", "ns_")) else f"{base}_n{ndraft}"
 
 
+def key_hash(secret: int) -> str:
+    """Truncated SHA-256 of a secret key, which records store instead of the key itself."""
+    return hashlib.sha256(f"textseal2-secret-{int(secret)}".encode()).hexdigest()[:16]
+
+
 def is_speculative(scheme: str) -> bool:
     return not scheme.startswith("ns_")
 
 
-def watermark_config(scheme: str, param: float, ndraft: int, secret: int = 42, prf: str = "hires") -> WatermarkConfig:
+def watermark_config(scheme: str, param: float, ndraft: int, secret: int = SECRET, prf: str = "hires") -> WatermarkConfig:
     """WatermarkConfig of a run. prf: PRF of the TextSeal2 runs ("hires" 53-bit; "textseal" 13-bit for the Llama pair)."""
     base = WatermarkConfig(secret_key=secret, ngram=WINDOW, num_speculative_tokens=ndraft)
     if scheme in ("arnone", "arts2"):
@@ -86,7 +93,7 @@ def watermark_config(scheme: str, param: float, ndraft: int, secret: int = 42, p
     raise ValueError(scheme)
 
 
-def detector_config(scheme: str, param: float, key_share_a: float | None, secret: int = 42, prf: str = "hires") -> WatermarkConfig | None:
+def detector_config(scheme: str, param: float, key_share_a: float | None, secret: int = SECRET, prf: str = "hires") -> WatermarkConfig | None:
     """Detector configuration of a run, as in the paper. key_share_a: share of emitted tokens under key A (speculative
     baselines draw residual tokens under key B, so their two-key tests weight the keys by the measured shares)."""
     base = WatermarkConfig(secret_key=secret, ngram=WINDOW)

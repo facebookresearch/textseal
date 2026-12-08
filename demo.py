@@ -26,7 +26,7 @@ def main():
     )
     parser.add_argument("--prompt", default="Explain why the sky is blue in two sentences.", help="Prompt")
     parser.add_argument("--max_tokens", type=int, default=200, help="Max generation tokens")
-    parser.add_argument("--secret_key", type=int, default=42, help="Watermark secret key")
+    parser.add_argument("--secret_key", type=int, default=852774, help="Watermark secret key")
     parser.add_argument("--temperature", type=float, default=0.8)
     parser.add_argument("--top_p", type=float, default=0.95)
     args = parser.parse_args()

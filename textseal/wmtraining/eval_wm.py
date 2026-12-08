@@ -23,7 +23,7 @@ Run with:
     python -m textseal.wmtraining.eval_wm --text_key wm_text\
         --mode forward --prompts_file /path/to/textseal \
         --num_sources 1 --watermark.ngram 2 --watermark.gamma 0.5 --watermark.secret_key 0 --watermark.scoring_method v1 --ckpt /path/to/data \
-        --watermark.secret_key 42
+        --watermark.secret_key 852774
 
     python -m textseal.wmtraining.eval_wm --text_key wm_text\
         --mode forward --prompts_file /path/to/data \

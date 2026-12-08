@@ -35,3 +35,12 @@ Project Support
   Christophe Ropers
   Rashel Moritz
   Vanessa Stark
+
+================================================================================
+
+Third-party code
+================
+
+textseal/watermarking/evaluation.py includes code adapted from OpenAI's human-eval
+(https://github.com/openai/human-eval, human_eval/execution.py), Copyright (c) OpenAI,
+under the MIT License. The license text is reproduced above that code.

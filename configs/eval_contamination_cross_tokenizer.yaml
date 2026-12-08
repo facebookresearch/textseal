@@ -1,3 +1,5 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
 # Evaluate contamination with cross-tokenizer detection
 # This config evaluates watermark radioactivity when the model uses a different
 # tokenizer than the one used to watermark the benchmarks.
@@ -5,7 +7,7 @@
 # Use case: Benchmarks watermarked with Llama tokenizer, model trained with TikToken
 #
 # Usage with stool.py (SLURM):
-# python -m textseal.common.stool script=textseal.wmtraining.eval_wm config=configs/eval_contamination_cross_tokenizer.yaml nodes=1 ngpu=1 partition=YOUR_PARTITION qos=YOUR_QOS time=4320
+# python -m textseal.utils.stool script=textseal.wmtraining.eval_wm config=configs/eval_contamination_cross_tokenizer.yaml nodes=1 ngpu=1 partition=YOUR_PARTITION qos=YOUR_QOS time=4320
 #
 # Usage direct (no SLURM):
 # python -m textseal.wmtraining.eval_wm ckpt=... mode=forward prompts_file=... wm_tokenizer_path=... watermark.secret_key=... (etc)

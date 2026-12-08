@@ -11,7 +11,9 @@ Work items: (dataset, kind, config, row, ans).
 Configs (common.py): speculative schemes through textseal.watermarking.speculative.SpeculativeGenerator (one answer at
 a time, full per-token / per-call logs), non-speculative ones (ns_*) through build_generator (batched).
 The process runs the items whose index is congruent to --shard modulo --n_shards, skips items already written (a relaunch
-resumes) and appends one jsonl record per answer to <out_dir>/<dataset>/<kind>/<config>/shard<k>.jsonl.
+resumes) and appends one jsonl record per answer to <out_dir>/<dataset>/<kind>/<config>/shard<k>.jsonl. Each record
+stores a fingerprint of its secret key; a relaunch refuses watermarked records made under another key, or before
+records stored it.
 
 Examples (paper settings: temperature 1, top-p 0.95, window 3):
     python -m textseal.analysis.textseal2.generate --out_dir runs/spec --configs residj:0.9 tsb:0.5 noneb --ndrafts 8
@@ -34,15 +36,21 @@ import transformers
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from textseal.analysis.textseal2.common import (
-    AIME_SUFFIX, DRAFT, TARGET, aime_problems, chat_prompt, config_name, is_speculative, load_questions, watermark_config,
+    AIME_SUFFIX, DRAFT, SECRET, TARGET, UNWATERMARKED, aime_problems, chat_prompt, config_name, is_speculative, load_questions,
+    key_hash, watermark_config,
 )
 from textseal.watermarking.generator import build_generator
 from textseal.watermarking.speculative import SpeculativeGenerator
 
 
 def answer_secret(row: int) -> int:
-    """Secret of the one-key-per-answer runs (distortion tests over keys); other runs use 42. Not written to the records."""
+    """Secret of the one-key-per-answer runs (distortion tests over keys); other runs use SECRET."""
     return 10_000_000 + 7919 * row
+
+
+def item_secret(it: dict) -> int:
+    """Base secret an item is generated under (speculative distortion runs: one per answer); records store its key_hash."""
+    return answer_secret(it["row"]) if it["kind"] == "dist" and is_speculative(it["scheme"]) else SECRET
 
 
 def sig6(obj):
@@ -90,6 +98,24 @@ def build_items(args) -> list[dict]:
 
 def item_id(it: dict) -> tuple:
     return (it["dataset"], it["kind"], config_name(it["scheme"], it["rho"], it["ndraft"]), it["row"], it["ans"])
+
+
+def done_items(out_dir: Path, shard: int) -> set:
+    """Items this shard already wrote. Exits on a watermarked record whose key_hash differs from the key the item uses
+    now: resuming would mix keys in one run. Records written before they stored one (old default key 42) count as such."""
+    done = set()
+    for f in out_dir.glob(f"*/*/*/shard{shard:04d}.jsonl"):
+        for line in open(f):
+            try:
+                rec = json.loads(line)
+                rid = item_id(rec)
+            except (json.JSONDecodeError, KeyError):
+                continue
+            if rec["scheme"] not in UNWATERMARKED and rec.get("key_hash") != key_hash(item_secret(rec)):
+                sys.exit(f"{f}: {rid} was generated under another key (key_hash {rec.get('key_hash')}, expected "
+                         f"{key_hash(item_secret(rec))}); use a new --out_dir")
+            done.add(rid)
+    return done
 
 
 def prompt_of(it: dict, tok, prompts: dict, args) -> tuple[list[int], int, dict]:
@@ -148,13 +174,7 @@ def main() -> None:
     torch.backends.cuda.enable_cudnn_sdp(False)
     items = build_items(args)[args.shard :: args.n_shards]
     out_dir = Path(args.out_dir)
-    done = set()
-    for f in out_dir.glob(f"*/*/*/shard{args.shard:04d}.jsonl"):
-        for line in open(f):
-            try:
-                done.add(item_id(json.loads(line)))
-            except (json.JSONDecodeError, KeyError):
-                pass
+    done = done_items(out_dir, args.shard)
     todo = [it for it in items if item_id(it) not in done]
     print(f"shard {args.shard}/{args.n_shards}: {len(items)} items, {len(todo)} to do", flush=True)
     if not todo:
@@ -171,13 +191,13 @@ def main() -> None:
     t_start = time.time()
     spec_items = [it for it in todo if is_speculative(it["scheme"])]
     for jj, it in enumerate(spec_items):
-        secret = answer_secret(it["row"]) if it["kind"] == "dist" else 42
+        secret = item_secret(it)
         wm_args = watermark_config(it["scheme"], it["rho"], it["ndraft"], secret, args.prf)
         gen = SpeculativeGenerator(draft, target, tok, wm_args)
         torch.manual_seed(1_000_003 * it["seed"] + 1009 * it["row"] + it["ans"] + 7 * it["ndraft"])
         prompt, max_new, extra = prompt_of(it, tok, prompts, args)
         res = gen.generate_one(prompt, max_new, args.temperature, args.top_p)
-        rec = {**it, **extra, "config": config_name(it["scheme"], it["rho"], it["ndraft"]), "key": res.pop("key"),
+        rec = {**it, **extra, "config": config_name(it["scheme"], it["rho"], it["ndraft"]), "key_hash": key_hash(secret), "key": res.pop("key"),
                "n_prompt": len(prompt), "max_new": max_new, "meta": meta, **res}
         write(out_dir, it, args.shard, rec)
         if jj % 20 == 0 or jj == len(spec_items) - 1:
@@ -189,7 +209,7 @@ def main() -> None:
         if not is_speculative(it["scheme"]):
             groups.setdefault((it["scheme"], it["rho"], it["dataset"], it["kind"]), []).append(it)
     for (scheme, param, dataset, kind), group in groups.items():
-        gen = build_generator(target, tok, watermark_config(scheme, param, 0, 42, args.prf))
+        gen = build_generator(target, tok, watermark_config(scheme, param, 0, SECRET, args.prf))
         name = config_name(scheme, param, 0)
         for start in range(0, len(group), args.batch_size):
             batch = group[start : start + args.batch_size]
@@ -199,7 +219,7 @@ def main() -> None:
             ids = gen.generate([p for p, _, _ in built], max(m for _, m, _ in built), args.temperature, args.top_p, return_ids=True)
             for it, (prompt, max_new, extra), out in zip(batch, built, ids):
                 out = out[:max_new]
-                write(out_dir, it, args.shard, {**it, **extra, "config": name, "n_prompt": len(prompt), "max_new": max_new,
+                write(out_dir, it, args.shard, {**it, **extra, "config": name, "key_hash": key_hash(SECRET), "n_prompt": len(prompt), "max_new": max_new,
                                                 "meta": meta, "ids": out, "wall_batch": time.time() - t0})
             print(f"{name} {dataset}/{kind}: {start + len(batch)}/{len(group)}", flush=True)
     print("done", flush=True)
