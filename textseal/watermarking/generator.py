@@ -164,6 +164,7 @@ class WmGenerator():
         for k, t in enumerate(prompt_tokens):
             input_text_mask[k, : len(t)] = True
 
+        prompt_lens = torch.tensor([len(t) for t in prompt_tokens], device=tokens.device)
         start_pos = min_prompt_size
         prev_pos = 0
         past_key_values = _make_cache(self.model)
@@ -188,11 +189,32 @@ class WmGenerator():
                 tokens[:, prev_pos:cur_pos], use_cache=True, past_key_values=past_key_values
             )
             past_key_values = outputs.past_key_values
-            ngram_tokens = tokens[:, cur_pos-self.ngram:cur_pos]
-            self._rows = (~input_text_mask[:, cur_pos] & ~eos_reached).tolist()  # rows generating at this step
-            next_toks = self.sample_next(outputs.logits[:, -1, :], ngram_tokens, temperature, top_p)
-            if self.wm_args.repeated_windows == "skip" and temperature > 0:
-                next_toks = self._sample_repeated_freely(next_toks, ngram_tokens, outputs.logits[:, -1, :], temperature, top_p)
+            raw_logits = outputs.logits[:, -1, :]
+            generating = ~input_text_mask[:, cur_pos] & ~eos_reached
+            # Leave the first `ngram` generated tokens unwatermarked (their windows overlap the prompt and are unscored).
+            if self.wm_args.watermark_type != "none" and self.ngram > 0:
+                in_buffer = generating & ((cur_pos - prompt_lens) < self.ngram)
+            else:
+                in_buffer = torch.zeros(bsz, dtype=torch.bool, device=tokens.device)
+            free = None
+            if bool(in_buffer.any()):
+                if temperature > 0:
+                    free = torch.multinomial(topp_law(raw_logits, temperature, top_p)[0], 1).squeeze(1)
+                else:
+                    free = torch.argmax(raw_logits, dim=-1)
+            need_wm = generating & ~in_buffer
+            self._rows = need_wm.tolist()
+            if bool(need_wm.any()):
+                ngram_tokens = tokens[:, max(0, cur_pos - self.ngram) : cur_pos]
+                next_toks = self.sample_next(raw_logits, ngram_tokens, temperature, top_p)
+                if self.wm_args.repeated_windows == "skip" and temperature > 0:
+                    next_toks = self._sample_repeated_freely(next_toks, ngram_tokens, raw_logits, temperature, top_p)
+                if free is not None:
+                    next_toks = torch.where(in_buffer, free, next_toks)
+            elif free is not None:
+                next_toks = free
+            else:
+                next_toks = torch.zeros(bsz, dtype=torch.long, device=tokens.device)
             
             if force_reasoning_end:
                 for ii in range(bsz):

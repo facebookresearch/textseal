@@ -85,17 +85,18 @@ class WmDetector():
             return []
 
         device = next(self.model.parameters()).device
-        tokens_tensor = torch.tensor([tokens], device=device)  # Already shape (1, seq_len)
-        
-        # Forward pass to get all logits (use tokens[:-1] to predict tokens[1:])
+        prefix = _default_prefix_ids(self.tokenizer)
+        tokens_tensor = torch.tensor([prefix + list(tokens)], device=device)
+
+        # Forward pass to get logits predicting tokens[1:] conditioned on prefix + tokens[:t]
         outputs = self.model(tokens_tensor[..., :-1])
-        logits = outputs.logits  # (1, seq_len, vocab_size)
-        
+        logits = outputs.logits[:, len(prefix):]
+
         # Compute entropy for each position
-        probs = torch.softmax(logits / temperature, dim=-1)  # (1, seq_len, vocab_size)
+        probs = torch.softmax(logits / temperature, dim=-1)
         log_probs = torch.where(probs > 0, probs.log(), torch.zeros_like(probs))
-        entropy = -(probs * log_probs).sum(dim=-1)  # (1, seq_len)
-        
+        entropy = -(probs * log_probs).sum(dim=-1)
+
         return entropy.squeeze(0).tolist()
     
     def get_scores_by_t(
@@ -441,12 +442,13 @@ class TextSealDetector:
         if self.model is None or len(token_ids) <= 1:
             return []
         device = next(self.model.parameters()).device
-        tokens = torch.tensor([token_ids], device=device)
-        logits = self.model(tokens).logits
+        prefix = _default_prefix_ids(self.tokenizer)
+        tokens = torch.tensor([prefix + list(token_ids[:-1])], device=device)
+        logits = self.model(tokens).logits[:, len(prefix):]
         log_probs = torch.log_softmax(logits, dim=-1)
         probs = log_probs.exp()
         entropy = -(probs * log_probs).sum(dim=-1)
-        return entropy.squeeze(0)[:-1].tolist()
+        return entropy.squeeze(0).tolist()
 
     @torch.no_grad()
     def _compute_entropies_batch(self, token_lists: list[list[int]]) -> list[list[float]]:
@@ -454,14 +456,17 @@ class TextSealDetector:
             return [[] for _ in token_lists]
 
         device = next(self.model.parameters()).device
+        prefix = _default_prefix_ids(self.tokenizer)
+        p_len = len(prefix)
+        seq_lists = [prefix + list(tokens) for tokens in token_lists]
         lengths = [len(tokens) for tokens in token_lists]
-        max_len = max(lengths)
+        max_len = max(len(s) for s in seq_lists)
         padded = []
         attention_masks = []
-        for tokens in token_lists:
-            pad_len = max_len - len(tokens)
-            padded.append([0] * pad_len + tokens)
-            attention_masks.append([0] * pad_len + [1] * len(tokens))
+        for seq in seq_lists:
+            pad_len = max_len - len(seq)
+            padded.append([0] * pad_len + seq)
+            attention_masks.append([0] * pad_len + [1] * len(seq))
 
         input_ids = torch.tensor(padded, device=device)
         attention_mask = torch.tensor(attention_masks, device=device)
@@ -476,7 +481,7 @@ class TextSealDetector:
             if seq_len <= 1:
                 results.append([])
                 continue
-            start = max_len - seq_len
+            start = max_len - (p_len + seq_len) + p_len
             results.append(entropy[ii, start:start + seq_len - 1].tolist())
         return results
 
@@ -657,6 +662,58 @@ class TextSealDetector:
         return [self._score_text(tokens, entropies, scoring_method) for tokens, entropies in zip(token_lists, entropies_list)]
 
 
+def _close_unclosed_think(text: str) -> str:
+    """If a rendered thinking chat header ends with an open `<think>`, close it before scoring a final answer."""
+    if text.rstrip().endswith("<think>"):
+        return text + ("" if text.endswith("\n") else "\n") + "</think>\n"
+    return text
+
+
+def _apply_template(tokenizer, messages: list[dict], add_generation_prompt: bool, enable_thinking: bool) -> str | None:
+    """Render messages with `tokenizer.apply_chat_template`, passing `enable_thinking` when supported."""
+    if not getattr(tokenizer, "chat_template", None) or not hasattr(tokenizer, "apply_chat_template"):
+        return None
+    try:
+        return tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=add_generation_prompt, enable_thinking=enable_thinking
+        )
+    except TypeError:
+        try:
+            return tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=add_generation_prompt
+            )
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+
+def _default_prefix_ids(tokenizer, prompt: str | None = None, enable_thinking: bool = False) -> list[int]:
+    """
+    Prefix token ids prepended to an answer before running the centred reference model:
+    - With `prompt`: render via the tokenizer's chat template (closing `<think>` when `enable_thinking=False`), or
+      encode `prompt` directly for non-chat tokenizers.
+    - Without `prompt`: for chat tokenizers, extract the assistant generation header with `enable_thinking` (e.g.
+      `<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n` on Qwen3/3.5, or closed `<think>\\n</think>\\n` on
+      DeepSeek-R1-Distill); for non-chat tokenizers, fall back to `[bos_token_id]` if set, else `[]`.
+    """
+    if prompt is not None:
+        rendered = _apply_template(tokenizer, [{"role": "user", "content": prompt}], True, enable_thinking)
+        text = _close_unclosed_think(rendered) if rendered is not None and not enable_thinking else (rendered if rendered is not None else prompt)
+        return list(_token_ids(tokenizer, [text])[0])
+    sentinel = [{"role": "user", "content": "__TEXTSEAL_PREFIX_SENTINEL__"}]
+    with_gen = _apply_template(tokenizer, sentinel, True, enable_thinking)
+    without_gen = _apply_template(tokenizer, sentinel, False, enable_thinking)
+    if with_gen is not None and without_gen is not None and with_gen.startswith(without_gen):
+        header = with_gen[len(without_gen):]
+        if not enable_thinking:
+            header = _close_unclosed_think(header)
+        if header:
+            return list(_token_ids(tokenizer, [header])[0])
+    bos = getattr(tokenizer, "bos_token_id", None)
+    return [bos] if bos is not None else []
+
+
 @torch.no_grad()
 def _next_token_topk(model, token_ids: list[int], prefix_ids: list[int] = (), k: int = 16):
     """
@@ -762,14 +819,23 @@ class TextSeal2Detector(WmDetector):
     def get_pvalue(self, score: float, ntoks: int, eps: float = 1e-200, alpha: float = None):
         return max(float(special.gammaincc(ntoks, score)), eps) if ntoks else 1.0
 
-    def detect(self, text, scoring_method: str | None = None) -> dict:
+    def detect(
+        self,
+        text,
+        scoring_method: str | None = None,
+        prompt: str | None = None,
+        enable_thinking: bool = False,
+    ) -> dict:
         """
         Detect one text (a string or token ids) on the positions get_scores_by_t keeps (scoring_method, default
         wm_args'): the centred test with the model, else the Gamma test.
+        With a chat/thinking reference model, prepends the assistant header with `<think>` closed by default (or the
+        rendered `prompt` if provided; set `enable_thinking=True` when scoring a visible-reasoning trace).
         """
         token_ids = _token_ids(self.tokenizer, [text])[0]
         if self.model is not None:
-            return self.centred_test(token_ids, *_next_token_topk(self.model, token_ids), scoring_method)
+            prefix_ids = _default_prefix_ids(self.tokenizer, prompt=prompt, enable_thinking=enable_thinking)
+            return self.centred_test(token_ids, *_next_token_topk(self.model, token_ids, prefix_ids), scoring_method)
         sm = scoring_method or self.wm_args.scoring_method
         seen = set() if sm in ("v1", "v2") else None
         scores = self.get_scores_by_t([token_ids], scoring_method=sm, seen_windows=seen)[0]
@@ -811,12 +877,13 @@ class DistillationDetector:
         self.tokenizer, self.wm_config, self.reference_model, self.top_k = tokenizer, wm_config, reference_model, top_k
         self.detector = None if self.centred else build_detector(tokenizer, wm_config)
 
-    def detect(self, texts: list[str], prompts: list[str] = None) -> dict:
+    def detect(self, texts: list[str], prompts: list[str] = None, enable_thinking: bool = False) -> dict:
         """
         One test over all answers (generated text only). prompts, optional: each answer's prompt as rendered; the
-        reference reads it first, and windows copied from it are not scored.
+        reference reads it first (with `<think>` closed when `enable_thinking=False`), and windows copied from it are
+        not scored.
         """
-        return self.detect_tokens(*self.reference_features(texts, prompts))
+        return self.detect_tokens(*self.reference_features(texts, prompts, enable_thinking=enable_thinking))
 
     def detect_model(self, model: PreTrainedModel, tokenizer: PreTrainedTokenizer, prompts, generation=None) -> dict:
         """
@@ -832,7 +899,8 @@ class DistillationDetector:
         answers = audit.generate_answers(model, tokenizer, by_domain, generation)
         name, system = audit.template_name(self.reference_model, self.tokenizer), generation.system_prompt
         features = {domain: self.reference_features(answers[domain], [
-            audit.render_prompt(self.tokenizer, name, p, system, generation.enable_thinking) for p in ps])
+            audit.render_prompt(self.tokenizer, name, p, system, generation.enable_thinking) for p in ps],
+            enable_thinking=generation.enable_thinking)
             for domain, ps in by_domain.items()}
         joint = [[x for f in features.values() for x in f[i]] for i in range(3)]
         report = {**self.detect_tokens(*joint), "answers": answers if isinstance(prompts, dict) else answers["all"]}
@@ -840,16 +908,29 @@ class DistillationDetector:
             report["domains"] = {domain: self.detect_tokens(*f) for domain, f in features.items()}
         return report
 
-    def reference_features(self, texts: list[str], prompts: list[str] = None) -> tuple:
+    def reference_features(self, texts: list[str], prompts: list[str] = None, enable_thinking: bool = False) -> tuple:
         """detect_tokens inputs: answer and prompt token ids, and the reference's (top_ids, top_probs) per answer."""
         if isinstance(texts, str):
             raise TypeError("detect() takes the list of the suspect's answers")
         answers = _token_ids(self.tokenizer, texts)
+        # Keep the caller's original prompt ids untouched for prompt-window filtering in detect_tokens().
         prompt_ids = _token_ids(self.tokenizer, prompts) if prompts is not None else [[] for _ in answers]
-        bos = getattr(self.tokenizer, "bos_token_id", None)
-        features = [_next_token_topk(self.reference_model, ids, p or ([bos] if bos is not None else []), self.top_k)
-                    if self.centred and self.reference_model is not None else (None, None)
-                    for ids, p in zip(answers, prompt_ids)]
+        if not (self.centred and self.reference_model is not None):
+            return answers, [(None, None) for _ in answers], prompt_ids
+        if prompts is not None:
+            ref_prompts = [_close_unclosed_think(p) if isinstance(p, str) and not enable_thinking else p for p in prompts]
+            ref_prefix_ids = _token_ids(self.tokenizer, ref_prompts)
+        else:
+            ref_prefix_ids = [[] for _ in answers]
+        default_prefix = (
+            _default_prefix_ids(self.tokenizer, prompt=None, enable_thinking=enable_thinking)
+            if any(not p for p in ref_prefix_ids)
+            else []
+        )
+        features = [
+            _next_token_topk(self.reference_model, ids, p or default_prefix, self.top_k)
+            for ids, p in zip(answers, ref_prefix_ids)
+        ]
         return answers, features, prompt_ids
 
     def detect_tokens(self, answers, features=None, prompt_ids=None) -> dict:

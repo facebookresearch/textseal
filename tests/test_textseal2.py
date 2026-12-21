@@ -99,6 +99,105 @@ def test_next_token_topk_matches_a_full_forward():
     assert np.isnan(_next_token_topk(model, ids, k=4)[1][0]).all() and not len(_next_token_topk(model, [], k=4)[0])
 
 
+def test_default_prefix_ids_closes_think_for_chat_and_reasoning_tokenizers():
+    from textseal.watermarking.detector import DistillationDetector, _close_unclosed_think, _default_prefix_ids
+
+    class _ChatTok(IntTokenizer):
+        chat_template = "dummy"
+
+        def __init__(self, supports_thinking_kwarg: bool):
+            super().__init__()
+            self._supports = supports_thinking_kwarg
+            self._vocab = {}
+
+        def _id(self, tok: str) -> int:
+            return self._vocab.setdefault(tok, 10 + len(self._vocab))
+
+        def encode(self, text, **kwargs):
+            return [int(w) if w.isdigit() else self._id(w) for w in text.split()]
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kwargs):
+            if not self._supports and "enable_thinking" in kwargs:
+                raise TypeError("unexpected keyword argument 'enable_thinking'")
+            base = f"<|user|> {messages[0]['content']} <|end|>"
+            if not add_generation_prompt:
+                return base
+            if self._supports and not kwargs.get("enable_thinking", False):
+                return base + " <|assistant|> <think> </think>"
+            return base + " <|assistant|> <think>"
+
+    # 1) Qwen3/3.5-style tokenizer supporting enable_thinking=False
+    qwen_tok = _ChatTok(supports_thinking_kwarg=True)
+    assert _default_prefix_ids(qwen_tok) == qwen_tok.encode("<|assistant|> <think> </think>")
+    assert _default_prefix_ids(qwen_tok, enable_thinking=True) == qwen_tok.encode("<|assistant|> <think>")
+    assert _default_prefix_ids(qwen_tok, prompt="42") == qwen_tok.encode("<|user|> 42 <|end|> <|assistant|> <think> </think>")
+
+    # 2) DeepSeek-R1-Distill-style tokenizer (no enable_thinking kwarg; always opens <think>)
+    r1_tok = _ChatTok(supports_thinking_kwarg=False)
+    assert _default_prefix_ids(r1_tok) == r1_tok.encode("<|assistant|> <think>\n</think>\n")
+    assert _default_prefix_ids(r1_tok, enable_thinking=True) == r1_tok.encode("<|assistant|> <think>")
+    assert _close_unclosed_think("<|assistant|><think>\n") == "<|assistant|><think>\n</think>\n"
+    assert _close_unclosed_think("<|assistant|><think>\n</think>\n") == "<|assistant|><think>\n</think>\n"
+    # User quoting </think> still closes trailing <think>; user mentioning <think> in non-thinking prompt is untouched
+    assert _close_unclosed_think("<|user|> quote </think> <|assistant|><think>\n").endswith("</think>\n")
+    assert _close_unclosed_think("<|user|> mention <think> <|assistant|>\n") == "<|user|> mention <think> <|assistant|>\n"
+
+    # 3) TextSeal2Detector.detect & DistillationDetector.reference_features forward the prefix without polluting prompt_ids
+    model = tiny_llama(0)
+    seen_lens = []
+    model.register_forward_pre_hook(lambda m, args: seen_lens.append(args[0].shape[1]))
+    det = build_detector(qwen_tok, CFG, model)
+    det.detect("1 2 3 4 5 6 7 8")
+    det.detect("1 2 3 4 5 6 7 8", prompt="9 10")
+    assert seen_lens[0] == len(_default_prefix_ids(qwen_tok)) + 7
+    assert seen_lens[1] == len(_default_prefix_ids(qwen_tok, prompt="9 10")) + 7
+
+    dd = DistillationDetector(r1_tok, CFG, reference_model=model)
+    dd.reference_features(["1 2 3 4 5 6"])
+    raw_prompt = "<|user|> 9 <|end|> <|assistant|> <think>"
+    _, _, returned_pids = dd.reference_features(["1 2 3 4 5 6"], prompts=[raw_prompt])
+    assert returned_pids[0] == r1_tok.encode(raw_prompt)  # synthetic </think> must not pollute prompt_ids
+    assert seen_lens[2] == len(_default_prefix_ids(r1_tok)) + 5
+    assert seen_lens[3] == len(r1_tok.encode(raw_prompt + "\n</think>\n")) + 5
+
+    # 4) Entropy-weighted detectors (TextSealDetector & WmDetector base) also prepend the default prefix!
+    ts1_det = build_detector(qwen_tok, WatermarkConfig(watermark_type="textseal", secret_key=852774, ngram=3), model)
+    ent_single = ts1_det._compute_entropies([1, 2, 3, 4, 5, 6])
+    ent_batch = ts1_det._compute_entropies_batch([[1, 2, 3, 4, 5, 6]])[0]
+    assert len(ent_single) == 5 and len(ent_batch) == 5 and np.allclose(ent_single, ent_batch, atol=1e-5)
+    assert seen_lens[4] == len(_default_prefix_ids(qwen_tok)) + 5
+    assert seen_lens[5] == len(_default_prefix_ids(qwen_tok)) + 6
+    ent_base = det.compute_token_entropies([1, 2, 3, 4, 5, 6])
+    assert len(ent_base) == 5 and seen_lens[6] == len(_default_prefix_ids(qwen_tok)) + 5
+
+
+def test_generator_unwatermarked_prefix_buffer():
+    """First `ngram` generated tokens must be unwatermarked (key-independent), work on <ngram-token prompts, and survive in-place logit bias."""
+    model = tiny_llama(0)
+    prompt = [TOK.decode([1, 2, 3, 4])]
+    for cfg_a, cfg_b in [
+        (replace(CFG, secret_key=111, repeated_windows="skip"), replace(CFG, secret_key=999, repeated_windows="skip")),
+        (replace(CFG, secret_key=111, repeated_windows="reuse"), replace(CFG, secret_key=999, repeated_windows="reuse")),
+        (WatermarkConfig(watermark_type="textseal", secret_key=111, ngram=3, mixing_alpha=0.5, repeated_windows="per_key"),
+         WatermarkConfig(watermark_type="textseal", secret_key=999, ngram=3, mixing_alpha=0.5, repeated_windows="per_key")),
+        (WatermarkConfig(watermark_type="greenlist", secret_key=111, ngram=3, delta=10.0),
+         WatermarkConfig(watermark_type="greenlist", secret_key=999, ngram=3, delta=10.0)),
+    ]:
+        torch.manual_seed(123)
+        ids_a = build_generator(model, TOK, cfg_a).generate(prompt, max_gen_len=12, temperature=1.0, top_p=0.95, return_ids=True)[0]
+        torch.manual_seed(123)
+        ids_b = build_generator(model, TOK, cfg_b).generate(prompt, max_gen_len=12, temperature=1.0, top_p=0.95, return_ids=True)[0]
+        assert ids_a[:3] == ids_b[:3], f"First 3 tokens differed across keys for {cfg_a.watermark_type}/{cfg_a.repeated_windows}"
+    # 1-token prompt (< ngram=3) must not crash TextSeal2 hires PRF while buffered!
+    torch.manual_seed(7)
+    short_ids = build_generator(model, TOK, CFG).generate([TOK.decode([5])], max_gen_len=8, temperature=1.0, top_p=0.95, return_ids=True)[0]
+    assert len(short_ids) == 8
+    # Greedy decoding (temperature=0) must also use raw argmax during buffer (no greenlist bias)
+    g_clean = build_generator(model, TOK, WatermarkConfig(watermark_type="none", ngram=3)).generate(prompt, max_gen_len=6, temperature=0.0, return_ids=True)[0]
+    g_green = build_generator(model, TOK, WatermarkConfig(watermark_type="greenlist", secret_key=111, ngram=3, delta=20.0)).generate(prompt, max_gen_len=6, temperature=0.0, return_ids=True)[0]
+    assert g_clean[:3] == g_green[:3]
+
+
 def _main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0
