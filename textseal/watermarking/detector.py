@@ -556,7 +556,9 @@ class TextSealDetector:
                 p_weighted = float(special.gammaincc(shape, weighted_sum / scale))
             else:
                 p_weighted = 1.0
-            p_value = min(p_weighted, p_unweighted)
+            # The smaller of two p-values is not a p-value; Bonferroni-correct it, as the
+            # adaptive ensemble does for its strategies.
+            p_value = min(1.0, 2 * min(p_weighted, p_unweighted))
             return {
                 "p_value": p_value,
                 "p_value_weighted": p_weighted,
